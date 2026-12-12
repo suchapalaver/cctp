@@ -1122,16 +1122,20 @@ mod tests {
     #[test]
     fn route_catalog_lists_supported_routes_on_rejection() {
         let error = ROUTE_CATALOG
-            .resolve(ChainArg::HyperEvm, ChainArg::Ethereum)
+            .resolve(ChainArg::HyperEvm, ChainArg::HyperEvm)
             .expect_err("unsupported route is invalid");
         let message = error.to_string();
 
         assert!(
-            message.contains("unsupported route hyperevm -> ethereum"),
+            message.contains("unsupported route hyperevm -> hyperevm"),
             "unexpected error: {message}"
         );
         assert!(
             message.contains("supported routes: ethereum -> hyperevm"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("hyperevm -> ethereum"),
             "unexpected error: {message}"
         );
         assert!(
