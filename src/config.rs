@@ -147,6 +147,9 @@ where
             false,
             "standard finality",
         );
+        if fast.value && !route.supports_fast_transfer() {
+            bail!("--fast is not supported for route {route}; use Standard Transfer");
+        }
         let max_fee_usdc = if !fast.value && cli_fast == Some(false) {
             sourced_optional_cli_only(args.max_fee_usdc, "--max-fee-usdc")
         } else {
@@ -950,10 +953,57 @@ mod tests {
     }
 
     #[test]
+    fn config_service_resolves_hyperevm_to_ethereum_for_standard_transfer() {
+        let args = BridgeArgs {
+            from: Some(ChainArg::HyperEvm),
+            to: Some(ChainArg::Ethereum),
+            ..sample_args()
+        };
+
+        let config = empty_service()
+            .bridge_config(args)
+            .expect("the HyperEVM to Ethereum route accepts Standard Transfer");
+
+        assert_eq!(
+            config.route.cctp_route().source_chain(),
+            NamedChain::Hyperliquid
+        );
+        assert_eq!(
+            config.route.cctp_route().destination_chain(),
+            NamedChain::Mainnet
+        );
+        assert_eq!(config.route.source_chain_id(), 999);
+        assert_eq!(config.route.destination_chain_id(), 1);
+        assert_eq!(config.rpc.source.as_str(), "https://hyperevm.example/");
+        assert_eq!(config.rpc.destination.as_str(), "https://ethereum.example/");
+        assert_eq!(
+            config.usdc,
+            address!("b88339CB7199b77E23DB6E890353E22632Ba630f")
+        );
+        assert_eq!(config.transfer, TransferRequest::Standard);
+    }
+
+    #[test]
+    fn config_service_rejects_fast_transfer_from_hyperevm() {
+        let args = BridgeArgs {
+            from: Some(ChainArg::HyperEvm),
+            to: Some(ChainArg::Ethereum),
+            fast: Some(true),
+            ..sample_args()
+        };
+
+        let error = empty_service()
+            .bridge_config(args)
+            .expect_err("HyperEVM only supports Standard Transfer as a source");
+
+        assert!(error.to_string().contains("--fast is not supported"));
+    }
+
+    #[test]
     fn config_service_rejects_unsupported_route_before_required_inputs() {
         let mut args = empty_args();
         args.from = Some(ChainArg::HyperEvm);
-        args.to = Some(ChainArg::Ethereum);
+        args.to = Some(ChainArg::HyperEvm);
 
         let error = empty_service()
             .bridge_config(args)
@@ -961,7 +1011,7 @@ mod tests {
         let message = error.to_string();
 
         assert!(
-            message.contains("unsupported route hyperevm -> ethereum"),
+            message.contains("unsupported route hyperevm -> hyperevm"),
             "unexpected error: {message}"
         );
         assert!(

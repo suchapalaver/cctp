@@ -84,6 +84,16 @@ cctp bridge \
   --recipient 0x0000000000000000000000000000000000000000
 ```
 
+To preview the reverse route with a connected Trezor and the same RPCs:
+
+```sh
+cctp bridge --from hyperevm --to ethereum --amount 1 --dry-run
+```
+
+This route uses Circle-issued native USDC on HyperEVM and supports Standard
+Transfer only. For a live transfer, the source account needs native USDC and
+HYPE for gas. The Ethereum relay account needs ETH if it submits the mint.
+
 For testnet validation, choose the testnet route explicitly and provide matching
 testnet RPC endpoints:
 
@@ -111,8 +121,8 @@ before resolving configuration. Keep real RPC URLs in local `.env`;
 `.env.example` documents the supported variable names and `.env` is ignored by
 git.
 
-By default this sends standard-finality CCTP v2 transactions. To request fast
-finality, pass `--fast`:
+By default this sends standard-finality CCTP v2 transactions. On routes that
+support fast finality, pass `--fast`:
 
 ```sh
 cctp bridge \
@@ -139,8 +149,7 @@ cctp bridge \
 By default the CLI waits for any relayer to complete the destination mint. If
 the relayer wait expires, it falls back to self-relay with the destination relay
 signer shown in the bridge intent. The fallback account must hold destination
-chain gas only if fallback self-relay is needed: HyperEVM for
-`ethereum -> hyperevm`, or Base Sepolia for `ethereum-sepolia -> base-sepolia`.
+chain gas only if fallback self-relay is needed.
 The fallback signer defaults to `--trezor-account`, but can be selected
 independently with `--relay-trezor-account`.
 
@@ -151,14 +160,15 @@ Supported routes are explicit CLI catalog entries:
 | From | To | Notes |
 | --- | --- | --- |
 | `ethereum` | `hyperevm` | Ethereum mainnet to HyperEVM CCTP v2. |
+| `hyperevm` | `ethereum` | HyperEVM to Ethereum mainnet, Standard Transfer only. |
 | `ethereum-sepolia` | `base-sepolia` | Explicit testnet route for dry-run and test-funds validation. |
 
 Unsupported routes fail during config resolution before wallet initialization.
 
 ## HyperEVM, Not HyperCore
 
-This CLI's first route is Ethereum mainnet -> HyperEVM. It does not implement
-HyperCore forwarding. The current bridge path is a normal EVM CCTP v2 transfer:
+The CLI bridges between Ethereum mainnet and HyperEVM in either direction.
+The bridge path is a normal EVM CCTP v2 transfer:
 it does not build hook payloads, does not target a HyperCore forwarder, and does
 not set a destination-caller requirement.
 
