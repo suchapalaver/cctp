@@ -1,6 +1,6 @@
 use alloy::{
     primitives::Address,
-    signers::trezor::{HDPath, TrezorSigner},
+    signers::trezor::{HDPath, TrezorError, TrezorSigner},
 };
 use async_trait::async_trait;
 use clap::ValueEnum;
@@ -121,9 +121,16 @@ impl WalletConfig {
         match self {
             Self::Trezor { .. } => {
                 let account_index = self.trezor_account_index()?;
-                TrezorSigner::new(HDPath::TrezorLive(account_index), Some(chain_id))
-                    .await
-                    .map_err(Into::into)
+                let derivation = HDPath::TrezorLive(account_index);
+                match TrezorSigner::new(derivation.clone(), Some(chain_id)).await {
+                    Err(TrezorError::Client(trezor_client::Error::UnsupportedNetwork)) => {
+                        crate::trezor_pin::unlock_for_address_read()?;
+                        TrezorSigner::new(derivation, Some(chain_id))
+                            .await
+                            .wrap_err("failed to open the Alloy signer after Trezor PIN entry")
+                    }
+                    result => result.map_err(Into::into),
+                }
             }
         }
     }

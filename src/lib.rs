@@ -32,6 +32,7 @@ mod logging;
 pub(crate) mod provider;
 pub(crate) mod reporter;
 pub(crate) mod routes;
+mod trezor_pin;
 pub(crate) mod wallet;
 
 use chain::ChainArg;
