@@ -6,6 +6,8 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 9 * * *"
 
 jobs:
   check:
@@ -21,6 +23,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Check Nix against latest stable Rust
+        run: |
+          stable=$(rustup run stable rustc --version | cut -d' ' -f2)
+          locked=$(nix eval --no-update-lock-file --raw .#devShells.x86_64-linux.default.rustVersion)
+          if [[ "$locked" != "$stable" ]]; then
+            echo "::error::Nix uses Rust $locked, stable is $stable. Run nix flake update rust-overlay."
+            exit 1
+          fi
 
       - name: Format
         run: cargo fmt -- --check

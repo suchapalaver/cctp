@@ -21,7 +21,14 @@ The source repository, published crate, and installed command are all named
 
 ## Development
 
-This repository includes a Nix flake for a reproducible Rust development shell.
+Use the latest stable Rust release. Rustup and Nix both read
+[`rust-toolchain.toml`](rust-toolchain.toml). Run `rustup update stable` for a
+local rustup installation. CI compares the locked Nix compiler with stable
+on every PR and daily. If they differ, run `nix flake update rust-overlay`,
+rerun the checks below, and commit `flake.lock`.
+
+The Nix shell supports x86-64 and ARM64 Linux and Apple Silicon macOS.
+Use rustup on Intel macOS; the pinned Nixpkgs no longer supports it.
 With [direnv](https://direnv.net/) and [nix-direnv](https://github.com/nix-community/nix-direnv),
 entering the repo loads that shell automatically (`.envrc` uses `use flake`).
 Allow it once with `direnv allow`.

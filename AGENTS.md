@@ -4,6 +4,11 @@ This file provides coding-agent guidance for this repository.
 
 ## Build And Verification
 
+Use the latest stable Rust release for development, CI, and publishing.
+Keep `rust-toolchain.toml` on `stable`. Refresh the Nix pin with
+`nix flake update rust-overlay` when stable changes and commit the lockfile.
+Cargo's `rust-version` describes compiler compatibility, not the development channel.
+
 Use the Nix development shell for local checks:
 
 ```sh
