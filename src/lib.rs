@@ -25,10 +25,10 @@ use clap::{Args, Parser, Subcommand};
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::Serialize;
 use tokio::time::sleep;
-use tracing_subscriber::EnvFilter;
 
 pub(crate) mod chain;
 pub(crate) mod config;
+mod logging;
 pub(crate) mod provider;
 pub(crate) mod reporter;
 pub(crate) mod routes;
@@ -56,7 +56,6 @@ use routes::RouteConfig;
 use wallet::{RelaySignerRuntime, SourceSignerRuntime, WalletRole};
 use wallet::{ResolvedRelay, TrezorWalletService, WalletKind, WalletService};
 
-const DEFAULT_LOG_FILTER: &str = "info,cctp_rs=info";
 const DEFAULT_FAST_FEE_BUFFER_PERCENT: u32 = 20;
 
 #[derive(Debug, Parser)]
@@ -199,14 +198,7 @@ struct BridgeArgs {
 pub async fn run() -> Result<()> {
     load_dotenv()?;
 
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .try_init()
-        .map_err(|error| eyre!(error))
-        .wrap_err("failed to initialize logging subscriber")?;
+    logging::init().wrap_err("failed to initialize logging subscriber")?;
 
     let cli = Cli::parse();
     match cli.command {
