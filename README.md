@@ -90,6 +90,11 @@ To preview the reverse route with a connected Trezor and the same RPCs:
 cctp bridge --from hyperevm --to ethereum --amount 1 --dry-run
 ```
 
+If the Trezor displays a PIN matrix, run the CLI in an interactive terminal.
+For each digit of your PIN, find its position on the Trezor screen and enter
+the corresponding position from the CLI's numbered grid. Input is hidden.
+Press Enter with an empty input to cancel.
+
 This route uses Circle-issued native USDC on HyperEVM and supports Standard
 Transfer only. For a live transfer, the source account needs native USDC and
 HYPE for gas. The Ethereum relay account needs ETH if it submits the mint.
