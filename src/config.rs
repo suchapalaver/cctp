@@ -18,6 +18,64 @@ pub(crate) const HYPEREVM_RPC_ENV: &str = "HYPEREVM_RPC_URL";
 pub(crate) const ETHEREUM_SEPOLIA_RPC_ENV: &str = "ETHEREUM_SEPOLIA_RPC_URL";
 pub(crate) const BASE_SEPOLIA_RPC_ENV: &str = "BASE_SEPOLIA_RPC_URL";
 
+#[derive(Debug, Default, clap::Args)]
+pub(crate) struct RpcArgs {
+    /// Ethereum mainnet RPC URL.
+    #[arg(long)]
+    pub(crate) ethereum_rpc: Option<String>,
+    /// HyperEVM RPC URL.
+    #[arg(long)]
+    pub(crate) hyperevm_rpc: Option<String>,
+    /// Ethereum Sepolia testnet RPC URL.
+    #[arg(long)]
+    pub(crate) ethereum_sepolia_rpc: Option<String>,
+    /// Base Sepolia testnet RPC URL.
+    #[arg(long)]
+    pub(crate) base_sepolia_rpc: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct BurnArgs {
+    /// Source chain of the original burn.
+    #[arg(long)]
+    from: ChainArg,
+    /// Destination chain of the original burn.
+    #[arg(long)]
+    to: ChainArg,
+    /// Source burn transaction hash, not the approval or mint hash.
+    #[arg(long)]
+    burn_tx: alloy::primitives::TxHash,
+    #[command(flatten)]
+    rpc: RpcArgs,
+    /// Read RPC URLs and output mode from this TOML file.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+    #[arg(long, value_enum)]
+    output: Option<OutputMode>,
+}
+
+pub(crate) struct BurnConfig {
+    pub(crate) route: RouteConfig,
+    pub(crate) burn_tx: alloy::primitives::TxHash,
+    pub(crate) rpc: RpcEndpoints,
+    pub(crate) output: OutputMode,
+}
+
+impl<E: EnvSource> CliConfigService<E> {
+    pub(crate) fn burn_config(&self, args: BurnArgs) -> Result<BurnConfig> {
+        let route = ROUTE_CATALOG.resolve(args.from, args.to)?;
+        let file = BridgeConfigFile::read_optional(args.config.as_deref())?;
+        let endpoints =
+            CHAIN_ENDPOINT_CATALOG.resolve_route(&route, &args.rpc, &file, &self.env)?;
+        Ok(BurnConfig {
+            route,
+            burn_tx: args.burn_tx,
+            rpc: RpcEndpoints::from_resolved(&endpoints),
+            output: args.output.or(file.output).unwrap_or(OutputMode::Human),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum OutputMode {
@@ -103,7 +161,8 @@ where
             "missing amount; set --amount or amount in the config file",
         )?;
 
-        let resolved_rpc = CHAIN_ENDPOINT_CATALOG.resolve_route(&route, &args, &file, &self.env)?;
+        let resolved_rpc =
+            CHAIN_ENDPOINT_CATALOG.resolve_route(&route, &args.rpc, &file, &self.env)?;
 
         let wallet = sourced_cli_file_default(
             args.wallet,
@@ -765,10 +824,7 @@ mod tests {
             to: None,
             amount: None,
             recipient: None,
-            ethereum_rpc: None,
-            hyperevm_rpc: None,
-            ethereum_sepolia_rpc: None,
-            base_sepolia_rpc: None,
+            rpc: crate::config::RpcArgs::default(),
             wallet: None,
             trezor_account: None,
             relay_trezor_account: None,
@@ -789,8 +845,11 @@ mod tests {
             from: Some(ChainArg::Ethereum),
             to: Some(ChainArg::HyperEvm),
             amount: Some("1.25".to_owned()),
-            ethereum_rpc: Some("https://ethereum.example".to_owned()),
-            hyperevm_rpc: Some("https://hyperevm.example".to_owned()),
+            rpc: crate::config::RpcArgs {
+                ethereum_rpc: Some("https://ethereum.example".to_owned()),
+                hyperevm_rpc: Some("https://hyperevm.example".to_owned()),
+                ..Default::default()
+            },
             wallet: Some(WalletKind::Trezor),
             trezor_account: Some(0),
             ..empty_args()
@@ -802,8 +861,11 @@ mod tests {
             from: Some(ChainArg::EthereumSepolia),
             to: Some(ChainArg::BaseSepolia),
             amount: Some("1.25".to_owned()),
-            ethereum_sepolia_rpc: Some("https://ethereum-sepolia.example".to_owned()),
-            base_sepolia_rpc: Some("https://base-sepolia.example".to_owned()),
+            rpc: crate::config::RpcArgs {
+                ethereum_sepolia_rpc: Some("https://ethereum-sepolia.example".to_owned()),
+                base_sepolia_rpc: Some("https://base-sepolia.example".to_owned()),
+                ..Default::default()
+            },
             wallet: Some(WalletKind::Trezor),
             trezor_account: Some(0),
             ..empty_args()
@@ -1271,7 +1333,7 @@ dry_run = true
         let mut args = empty_args();
         args.config = Some(path);
         args.amount = Some("3".to_owned());
-        args.ethereum_rpc = Some("https://cli.ethereum.example".to_owned());
+        args.rpc.ethereum_rpc = Some("https://cli.ethereum.example".to_owned());
         args.trezor_account = Some(9);
 
         let config = config_service(&[(HYPEREVM_RPC_ENV, "https://env.hyperevm.example")])

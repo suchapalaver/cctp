@@ -30,6 +30,8 @@ pub(crate) mod chain;
 pub(crate) mod config;
 mod logging;
 pub(crate) mod provider;
+mod recovery;
+mod recovery_message;
 pub(crate) mod reporter;
 pub(crate) mod routes;
 mod trezor_pin;
@@ -71,6 +73,16 @@ struct Cli {
 enum Commands {
     /// Bridge USDC over a supported CCTP route.
     Bridge(BridgeArgs),
+    /// Check a previous burn without connecting a wallet.
+    Status(config::BurnArgs),
+    /// Confirm and submit only the destination mint of an existing burn.
+    Recover {
+        #[command(flatten)]
+        burn: config::BurnArgs,
+        /// Destination Trezor address index paying for gas.
+        #[arg(long)]
+        relay_trezor_account: u32,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -95,21 +107,8 @@ struct BridgeArgs {
     #[arg(long)]
     recipient: Option<Address>,
 
-    /// Ethereum mainnet RPC URL.
-    #[arg(long)]
-    ethereum_rpc: Option<String>,
-
-    /// HyperEVM RPC URL.
-    #[arg(long)]
-    hyperevm_rpc: Option<String>,
-
-    /// Ethereum Sepolia testnet RPC URL.
-    #[arg(long)]
-    ethereum_sepolia_rpc: Option<String>,
-
-    /// Base Sepolia testnet RPC URL.
-    #[arg(long)]
-    base_sepolia_rpc: Option<String>,
+    #[command(flatten)]
+    rpc: config::RpcArgs,
 
     /// Wallet backend.
     #[arg(long, value_enum)]
@@ -204,6 +203,19 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Bridge(args) => run_bridge(args).await,
+        Commands::Status(args) => recovery::run(args, recovery::Action::Status).await,
+        Commands::Recover {
+            burn,
+            relay_trezor_account,
+        } => {
+            recovery::run(
+                burn,
+                recovery::Action::Recover(wallet::WalletConfig::Trezor {
+                    account: relay_trezor_account,
+                }),
+            )
+            .await
+        }
     }
 }
 
@@ -334,7 +346,7 @@ where
         }
 
         self.approval_service
-            .confirm(intent.amount, config.confirmation)?;
+            .confirm(Confirmation::Bridge(intent.amount, config.confirmation))?;
         self.reporter.report_workflow_start()?;
 
         let runtime = self.provider_service.runtime(bridge, providers);
@@ -344,8 +356,17 @@ where
             source_signer_address,
             recipient,
         );
-        let outcome = workflow.run().await?;
-        self.reporter.report_outcome(&outcome)?;
+        let submitted = workflow.submit_burn().await?;
+        let burn_tx = submitted.burn_tx;
+        let outcome = async {
+            self.reporter.report_burn(config.route, burn_tx)?;
+            let outcome = workflow.complete(submitted).await?;
+            self.reporter.report_outcome(&outcome)?;
+            Ok::<_, eyre::Report>(outcome)
+        }.await.wrap_err_with(|| format!(
+            "burn submitted: {burn_tx}; do not burn again. Check with cctp status --from {} --to {} --burn-tx {burn_tx}",
+            config.route.from(), config.route.to()
+        ))?;
         Ok(BridgeRunResult::Executed(outcome))
     }
 }
@@ -445,6 +466,13 @@ struct BridgeWorkflow<R> {
     recipient: Address,
 }
 
+struct SubmittedBurn {
+    token_messenger: Address,
+    destination_domain: DomainId,
+    approval: ApprovalOutcome,
+    burn_tx: TxHash,
+}
+
 impl<R> BridgeWorkflow<R>
 where
     R: BridgeRuntime,
@@ -463,7 +491,7 @@ where
         }
     }
 
-    async fn run(&mut self) -> Result<BridgeOutcome> {
+    async fn submit_burn(&mut self) -> Result<SubmittedBurn> {
         let token_messenger = self.runtime.token_messenger_v2_contract()?;
         let destination_domain = self.runtime.destination_domain_id()?;
         let amount = self.config.amount.atomic();
@@ -493,6 +521,21 @@ where
             .burn(amount, self.source_sender, self.config.usdc)
             .await
             .wrap_err("failed to send CCTP burn transaction")?;
+        Ok(SubmittedBurn {
+            token_messenger,
+            destination_domain,
+            approval,
+            burn_tx,
+        })
+    }
+
+    async fn complete(&mut self, submitted: SubmittedBurn) -> Result<BridgeOutcome> {
+        let SubmittedBurn {
+            token_messenger,
+            destination_domain,
+            approval,
+            burn_tx,
+        } = submitted;
         self.runtime
             .wait_source_receipt(burn_tx, "burn", 120, Duration::from_secs(12))
             .await?;
@@ -736,12 +779,13 @@ where
     }
 }
 
+enum Confirmation {
+    Bridge(UsdcAmount, ConfirmationPolicy),
+    DestinationMint(UsdcAmount),
+}
+
 trait IntentApprovalService {
-    fn confirm(
-        &self,
-        amount: UsdcAmount,
-        policy: ConfirmationPolicy,
-    ) -> Result<(), ConfirmationError>;
+    fn confirm(&self, intent: Confirmation) -> Result<(), ConfirmationError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -762,33 +806,27 @@ enum ConfirmationError {
 struct TerminalIntentApprovalService;
 
 impl IntentApprovalService for TerminalIntentApprovalService {
-    fn confirm(
-        &self,
-        amount: UsdcAmount,
-        policy: ConfirmationPolicy,
-    ) -> Result<(), ConfirmationError> {
-        match policy {
-            ConfirmationPolicy::SkipPrompt => {
-                let mut stderr = io::stderr().lock();
-                writeln!(stderr, "Confirmation skipped by --yes.")
-                    .map_err(ConfirmationError::WriteStatus)
+    fn confirm(&self, intent: Confirmation) -> Result<(), ConfirmationError> {
+        let mut stderr = io::stderr().lock();
+        let prompt = match intent {
+            Confirmation::Bridge(_, ConfirmationPolicy::SkipPrompt) => {
+                return writeln!(stderr, "Confirmation skipped by --yes.")
+                    .map_err(ConfirmationError::WriteStatus);
             }
-            ConfirmationPolicy::RequireInteractive => {
-                let mut stderr = io::stderr().lock();
-                write!(
-                    stderr,
-                    "Type CONFIRM to sign and submit this bridge intent for {amount} USDC: "
-                )
-                .map_err(ConfirmationError::WritePrompt)?;
-                stderr.flush().map_err(ConfirmationError::FlushPrompt)?;
-
-                let mut input = String::new();
-                let _bytes_read = io::stdin()
-                    .read_line(&mut input)
-                    .map_err(ConfirmationError::ReadInput)?;
-                validate_confirmation_input(&input)
+            Confirmation::Bridge(amount, ConfirmationPolicy::RequireInteractive) => {
+                format!("sign and submit this bridge intent for {amount} USDC")
             }
-        }
+            Confirmation::DestinationMint(amount) => {
+                format!("sign only the destination mint for the existing {amount} USDC burn")
+            }
+        };
+        write!(stderr, "Type CONFIRM to {prompt}: ").map_err(ConfirmationError::WritePrompt)?;
+        stderr.flush().map_err(ConfirmationError::FlushPrompt)?;
+        let mut input = String::new();
+        let _bytes_read = io::stdin()
+            .read_line(&mut input)
+            .map_err(ConfirmationError::ReadInput)?;
+        validate_confirmation_input(&input)
     }
 }
 
@@ -952,7 +990,10 @@ where
             .await
             .wrap_err_with(|| format!("failed to poll {label} transaction receipt"))?;
 
-        if receipt.is_some() {
+        if let Some(receipt) = receipt {
+            if !receipt.status() {
+                bail!("{label} transaction {tx_hash} reverted");
+            }
             return Ok(());
         }
 
@@ -1031,10 +1072,7 @@ mod tests {
             to: None,
             amount: None,
             recipient: None,
-            ethereum_rpc: None,
-            hyperevm_rpc: None,
-            ethereum_sepolia_rpc: None,
-            base_sepolia_rpc: None,
+            rpc: crate::config::RpcArgs::default(),
             wallet: None,
             trezor_account: None,
             relay_trezor_account: None,
@@ -1055,8 +1093,11 @@ mod tests {
             from: Some(ChainArg::Ethereum),
             to: Some(ChainArg::HyperEvm),
             amount: Some("1.25".to_owned()),
-            ethereum_rpc: Some("https://ethereum.example".to_owned()),
-            hyperevm_rpc: Some("https://hyperevm.example".to_owned()),
+            rpc: crate::config::RpcArgs {
+                ethereum_rpc: Some("https://ethereum.example".to_owned()),
+                hyperevm_rpc: Some("https://hyperevm.example".to_owned()),
+                ..Default::default()
+            },
             wallet: Some(WalletKind::Trezor),
             trezor_account: Some(0),
             ..empty_args()
@@ -1068,8 +1109,11 @@ mod tests {
             from: Some(ChainArg::EthereumSepolia),
             to: Some(ChainArg::BaseSepolia),
             amount: Some("1.25".to_owned()),
-            ethereum_sepolia_rpc: Some("https://ethereum-sepolia.example".to_owned()),
-            base_sepolia_rpc: Some("https://base-sepolia.example".to_owned()),
+            rpc: crate::config::RpcArgs {
+                ethereum_sepolia_rpc: Some("https://ethereum-sepolia.example".to_owned()),
+                base_sepolia_rpc: Some("https://base-sepolia.example".to_owned()),
+                ..Default::default()
+            },
             wallet: Some(WalletKind::Trezor),
             trezor_account: Some(0),
             ..empty_args()
@@ -1330,6 +1374,9 @@ mod tests {
             .report_workflow_start()
             .expect("workflow JSON event serializes");
         reporter
+            .report_burn(intent.route, outcome.burn_tx)
+            .expect("submitted burn serializes");
+        reporter
             .report_outcome(&outcome)
             .expect("outcome JSON event serializes");
 
@@ -1340,7 +1387,10 @@ mod tests {
         let burn_tx = tx_hash(0x22).to_string();
         let mint_tx = tx_hash(0x33).to_string();
 
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2]["event"], "burn_submitted");
+        assert_eq!(events[2]["data"]["burn_tx"], burn_tx);
+        assert_eq!(events[2]["data"]["route"]["source"]["chain_id"], 1);
         assert_eq!(events[0]["event"].as_str(), Some("bridge_intent"));
         assert_eq!(
             events[0]["data"]["route"]["source"]["cli"].as_str(),
@@ -1418,30 +1468,30 @@ mod tests {
             Some("CLI flag --output")
         );
         assert_eq!(events[1]["event"].as_str(), Some("workflow_start"));
-        assert_eq!(events[2]["event"].as_str(), Some("bridge_outcome"));
-        assert_eq!(events[2]["data"]["status"].as_str(), Some("complete"));
+        assert_eq!(events[3]["event"].as_str(), Some("bridge_outcome"));
+        assert_eq!(events[3]["data"]["status"].as_str(), Some("complete"));
         assert_eq!(
-            events[2]["data"]["destination_domain"]["domain_id"].as_u64(),
+            events[3]["data"]["destination_domain"]["domain_id"].as_u64(),
             Some(19)
         );
         assert_eq!(
-            events[2]["data"]["approval"]["status"].as_str(),
+            events[3]["data"]["approval"]["status"].as_str(),
             Some("confirmed")
         );
         assert_eq!(
-            events[2]["data"]["transactions"]["approval"].as_str(),
+            events[3]["data"]["transactions"]["approval"].as_str(),
             Some(approval_tx.as_str())
         );
         assert_eq!(
-            events[2]["data"]["transactions"]["burn"].as_str(),
+            events[3]["data"]["transactions"]["burn"].as_str(),
             Some(burn_tx.as_str())
         );
         assert_eq!(
-            events[2]["data"]["transactions"]["mint"].as_str(),
+            events[3]["data"]["transactions"]["mint"].as_str(),
             Some(mint_tx.as_str())
         );
         assert_eq!(
-            events[2]["data"]["completion"]["status"].as_str(),
+            events[3]["data"]["completion"]["status"].as_str(),
             Some("self_relay_minted")
         );
     }
@@ -1488,6 +1538,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_burn_report_retains_recovery_command() -> Result<()> {
+        let calls = SharedCalls::default();
+        let mut app = mock_bridge_app(calls.clone());
+        app.reporter.interrupt_after_burn = true;
+        let error = app
+            .run(empty_service().bridge_config(sample_args())?)
+            .await
+            .expect_err("interrupted output stops the workflow after submission");
+        let burn = tx_hash(0x22);
+        assert!(error.to_string().contains(&format!(
+            "cctp status --from ethereum --to hyperevm --burn-tx {burn}"
+        )));
+        assert_eq!(calls.entries().last(), Some(&"report_burn"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn bridge_app_executes_successful_workflow_with_injected_services() -> Result<()> {
         let calls = SharedCalls::default();
         let config = empty_service()
@@ -1524,6 +1591,7 @@ mod tests {
                 "confirm",
                 "report_workflow_start",
                 "runtime",
+                "report_burn",
                 "report_outcome"
             ]
         );
@@ -1759,11 +1827,7 @@ mod tests {
     }
 
     impl IntentApprovalService for MockApprovalService {
-        fn confirm(
-            &self,
-            _amount: UsdcAmount,
-            _policy: ConfirmationPolicy,
-        ) -> Result<(), ConfirmationError> {
+        fn confirm(&self, _intent: Confirmation) -> Result<(), ConfirmationError> {
             self.calls.push("confirm");
             Ok(())
         }
@@ -1772,9 +1836,18 @@ mod tests {
     #[derive(Clone, Debug)]
     struct MockReporter {
         calls: SharedCalls,
+        interrupt_after_burn: bool,
     }
 
     impl Reporter for MockReporter {
+        fn report_burn(&self, _route: RouteConfig, _burn: TxHash) -> Result<()> {
+            self.calls.push("report_burn");
+            if self.interrupt_after_burn {
+                bail!("output interrupted");
+            }
+            Ok(())
+        }
+
         fn report_intent(&self, _intent: &BridgeIntent) -> Result<()> {
             self.calls.push("report_intent");
             Ok(())
@@ -1868,7 +1941,10 @@ mod tests {
             MockApprovalService {
                 calls: calls.clone(),
             },
-            MockReporter { calls },
+            MockReporter {
+                calls,
+                interrupt_after_burn: false,
+            },
         )
     }
 
@@ -1897,7 +1973,12 @@ mod tests {
             runtime,
         );
 
-        let outcome = workflow.run().await.expect("workflow succeeds");
+        let burn = workflow
+            .submit_burn()
+            .await
+            .expect("mock burn is submitted");
+        assert_eq!(workflow.runtime.calls, ["get_allowance", "burn"]);
+        let outcome = workflow.complete(burn).await.expect("workflow succeeds");
 
         assert_eq!(outcome.approval, ApprovalOutcome::Skipped { allowance });
         assert_eq!(outcome.burn_tx, tx_hash(0x22));
@@ -1938,7 +2019,11 @@ mod tests {
             runtime,
         );
 
-        let outcome = workflow.run().await.expect("workflow succeeds");
+        let burn = workflow
+            .submit_burn()
+            .await
+            .expect("mock burn is submitted");
+        let outcome = workflow.complete(burn).await.expect("workflow succeeds");
 
         assert_eq!(
             outcome.completion,
@@ -1976,7 +2061,11 @@ mod tests {
             runtime,
         );
 
-        let outcome = workflow.run().await.expect("workflow succeeds");
+        let burn = workflow
+            .submit_burn()
+            .await
+            .expect("mock burn is submitted");
+        let outcome = workflow.complete(burn).await.expect("workflow succeeds");
 
         assert_eq!(
             outcome.approval,

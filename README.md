@@ -211,14 +211,52 @@ cctp bridge \
 
 The JSON stream includes a `bridge_intent` event with the route, signer,
 recipient, amount, transfer mode, relay policy, provider checks, contracts, and
-configuration provenance. Live runs also emit `workflow_start` and
-`bridge_outcome` events with transaction hashes and completion statuses.
+configuration provenance. Live runs emit `workflow_start`, then `burn_submitted`
+with `data.burn_tx` as soon as the RPC returns the hash, before waiting for
+a receipt. A successful run ends with `bridge_outcome`.
 
 The bridge intent also prints provenance for high-impact configuration values,
 including route, amount, recipient, wallet accounts, relay mode, fast mode, fee
 cap, and RPC endpoint roles. RPC endpoints are redacted to scheme, port, and a
 masked host suffix so API keys in host labels, paths, usernames, passwords, or
 query strings are not shown.
+
+## Check or finish an interrupted transfer
+
+After a burn is submitted, **do not restart `bridge`**. It can burn USDC a
+second time. Use the source **burn** hash, not the approval or mint hash.
+With both RPC URLs configured, check the original route without a wallet:
+
+```sh
+cctp status --from hyperevm --to ethereum --burn-tx "$BURN_TX"
+```
+
+Use `--output json` for these status events:
+
+- `awaiting_receipt`: check the hash and source chain, then retry status.
+- `awaiting_attestation`: the burn has a receipt. Check back after Circle signs.
+- `already_received`: the destination has consumed the message. No mint is needed.
+- `ready_to_mint`: the destination accepted a simulation. You can wait for a
+  relayer or pay destination gas to submit the mint yourself.
+
+For the last case only, select the Trezor index that will pay destination gas:
+
+```sh
+cctp recover --from hyperevm --to ethereum --burn-tx "$BURN_TX" \
+  --relay-trezor-account 0
+```
+
+Review the original amount, fee, recipient, destination contract, and gas payer
+before typing `CONFIRM`. Recovery cannot change the recipient, approve tokens,
+or submit another burn. It checks for a relayer again before minting. JSON mode
+reports `recovery_intent`, then `mint_submitted` and `mint_confirmed` for a
+self-relay. If interrupted again, use `status` with the original burn hash.
+
+Both commands require an explicit route and use the same RPC flags, environment
+variables, or `--config` file as `bridge`. Only direct, single-message native
+USDC burns without hooks or a restricted destination caller are supported.
+RPC failures, reverted burns, and mismatched or ambiguous messages are errors,
+not pending transfers.
 
 ## Configuration
 

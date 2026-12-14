@@ -268,24 +268,31 @@ impl WalletService for TrezorWalletService {
         &self,
         config: &BridgeConfig,
     ) -> Result<RelaySignerRuntime<TrezorSigner>> {
-        let wallet = config.relay.wallet();
+        Self::destination_signer(config.relay.wallet(), config.route).await
+    }
+}
 
+impl TrezorWalletService {
+    pub(crate) async fn destination_signer(
+        wallet: WalletConfig,
+        route: crate::routes::RouteConfig,
+    ) -> Result<RelaySignerRuntime<TrezorSigner>> {
         let signer = wallet
-            .trezor_signer(config.route.destination_chain_id())
+            .trezor_signer(route.destination_chain_id())
             .await
             .wrap_err_with(|| {
                 format!(
                     "failed to initialize Trezor signer for {} self-relay",
-                    config.route.destination_label()
+                    route.destination_label()
                 )
             })?;
         let address = signer.get_address().await.wrap_err_with(|| {
             format!(
                 "failed to read {} relay address from Trezor",
-                config.route.destination_label()
+                route.destination_label()
             )
         })?;
-        let account = wallet.account_info(WalletRole::DestinationRelay, config.route.to(), address);
+        let account = wallet.account_info(WalletRole::DestinationRelay, route.to(), address);
 
         Ok(RelaySignerRuntime { signer, account })
     }
