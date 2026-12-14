@@ -38,7 +38,7 @@ pub(crate) mod wallet;
 use chain::ChainArg;
 use config::{
     BridgeConfig, CliConfigService, ConfigService, ConfirmationPolicy, FastFeeCapRequest,
-    OutputMode, ReceivePolling, TransferRequest,
+    OutputMode, TransferRequest,
 };
 #[cfg(test)]
 use config::{ConfigValueSource, EnvSource, ManualFastFeeCap};
@@ -362,7 +362,7 @@ struct BridgeWorkflowConfig {
     usdc: Address,
     transfer_mode: TransferMode,
     relay: WorkflowRelay,
-    receive_polling: ReceivePolling,
+    receive_polling: Option<PollingConfig>,
 }
 
 impl BridgeWorkflowConfig {
@@ -510,11 +510,7 @@ where
             WorkflowRelay::WaitForRelayer { fallback } => {
                 match self
                     .runtime
-                    .wait_for_receive(
-                        &message,
-                        self.config.receive_polling.attempts(),
-                        self.config.receive_polling.interval_secs(),
-                    )
+                    .wait_for_receive(&message, self.config.receive_polling)
                     .await
                 {
                     Ok(()) => CompletionOutcome::RelayerCompleted,
@@ -599,8 +595,7 @@ pub(crate) trait BridgeRuntime {
     async fn wait_for_receive(
         &mut self,
         message: &[u8],
-        max_attempts: Option<u32>,
-        poll_interval: Option<u64>,
+        polling: Option<PollingConfig>,
     ) -> Result<()>;
 
     async fn mint_if_needed(
@@ -689,13 +684,9 @@ where
     async fn wait_for_receive(
         &mut self,
         message: &[u8],
-        max_attempts: Option<u32>,
-        poll_interval: Option<u64>,
+        polling: Option<PollingConfig>,
     ) -> Result<()> {
-        Ok(self
-            .bridge
-            .wait_for_receive(message, max_attempts, poll_interval)
-            .await?)
+        Ok(self.bridge.wait_for_receive(message, polling).await?)
     }
 
     async fn mint_if_needed(
@@ -854,7 +845,9 @@ fn resolve_fast_transfer_fee(
     live_fee: TransferFee,
     fee_cap: FastFeeCapRequest,
 ) -> Result<FastTransferFeeResolution> {
-    let live_fee_amount = live_fee.max_fee_with_buffer_percent(amount.atomic(), 0);
+    let live_fee_amount = live_fee
+        .max_fee_with_buffer_percent(amount.atomic(), 0)
+        .wrap_err("failed to calculate live fast-transfer fee")?;
 
     let (max_fee, cap_source) = match fee_cap {
         FastFeeCapRequest::Manual(manual_cap) => {
@@ -869,7 +862,9 @@ fn resolve_fast_transfer_fee(
             (manual_max_fee, FastFeeCapSource::Manual)
         }
         FastFeeCapRequest::Auto => (
-            live_fee.max_fee_with_buffer_percent(amount.atomic(), DEFAULT_FAST_FEE_BUFFER_PERCENT),
+            live_fee
+                .max_fee_with_buffer_percent(amount.atomic(), DEFAULT_FAST_FEE_BUFFER_PERCENT)
+                .wrap_err("failed to calculate buffered fast-transfer fee cap")?,
             FastFeeCapSource::LiveBuffered {
                 buffer_percent: DEFAULT_FAST_FEE_BUFFER_PERCENT,
             },
@@ -974,17 +969,14 @@ where
 )]
 mod tests {
     use super::*;
-    use crate::routes::{ETHEREUM_SEPOLIA_USDC, MAINNET_USDC, ROUTE_CATALOG};
+    use crate::routes::ROUTE_CATALOG;
     use crate::wallet::{RelayConfig, RelayFallbackConfig, WalletConfig};
     use alloy::primitives::address;
     use alloy_chains::NamedChain;
-    use cctp_rs::FeeBps;
-    use std::{
-        cell::RefCell,
-        collections::HashMap,
-        num::{NonZeroU32, NonZeroU64},
-        rc::Rc,
-    };
+    use cctp_rs::{AmountError, FeeBps};
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    const MAINNET_USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
 
     #[derive(Clone, Debug, Default)]
     struct TestEnv(HashMap<String, String>);
@@ -1109,7 +1101,10 @@ mod tests {
         );
         assert_eq!(route.source_label(), "Ethereum Sepolia testnet");
         assert_eq!(route.destination_label(), "Base Sepolia testnet");
-        assert_eq!(route.default_usdc(), ETHEREUM_SEPOLIA_USDC);
+        assert_eq!(
+            route.default_usdc(),
+            address!("1c7D4B196Cb0C7B01d743Fbc6116a902379C7238")
+        );
     }
 
     #[test]
@@ -1154,6 +1149,24 @@ mod tests {
                 buffer_percent: DEFAULT_FAST_FEE_BUFFER_PERCENT
             }
         );
+    }
+
+    #[test]
+    fn fast_fee_resolution_preserves_sdk_overflow_errors() {
+        let amount = UsdcAmount::from_atomic(U256::MAX);
+        let resolve = |hundredths| {
+            let fee = TransferFee::new(1000, FeeBps::from_hundredths(hundredths));
+            resolve_fast_transfer_fee(amount, fee, FastFeeCapRequest::Auto)
+                .expect_err("fees exceeding uint256 must fail before signing")
+        };
+        assert!(matches!(
+            resolve(1_000_001).downcast_ref::<AmountError>(),
+            Some(AmountError::FeeOverflow { .. })
+        ));
+        assert!(matches!(
+            resolve(900_000).downcast_ref::<AmountError>(),
+            Some(AmountError::FeeBufferOverflow { .. })
+        ));
     }
 
     #[test]
@@ -2029,12 +2042,10 @@ mod tests {
                 usdc: MAINNET_USDC,
                 transfer_mode: TransferMode::Standard,
                 relay,
-                receive_polling: ReceivePolling::AttemptsAndInterval {
-                    attempts: NonZeroU32::new(1)
-                        .expect("literal non-zero receive attempts should construct"),
-                    interval_secs: NonZeroU64::new(1)
-                        .expect("literal non-zero receive interval should construct"),
-                },
+                receive_polling: Some(
+                    PollingConfig::try_new(1, 1)
+                        .expect("one attempt with a one-second interval is valid"),
+                ),
             },
             runtime,
             source_sender(),
@@ -2117,8 +2128,7 @@ mod tests {
         async fn wait_for_receive(
             &mut self,
             _message: &[u8],
-            _max_attempts: Option<u32>,
-            _poll_interval: Option<u64>,
+            _polling: Option<PollingConfig>,
         ) -> Result<()> {
             self.calls.push("wait_for_receive");
             if self.receive_completes {

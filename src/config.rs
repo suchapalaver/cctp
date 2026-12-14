@@ -1,11 +1,7 @@
-use std::{
-    fs,
-    num::{NonZeroU32, NonZeroU64},
-    path::Path,
-};
+use std::{fs, path::Path};
 
 use alloy::primitives::Address;
-use cctp_rs::UsdcAmount;
+use cctp_rs::{CctpError, CctpV2, PollingConfig, UsdcAmount};
 use clap::ValueEnum;
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
@@ -147,7 +143,7 @@ where
             false,
             "standard finality",
         );
-        if fast.value && !route.supports_fast_transfer() {
+        if fast.value && !route.supports_fast_transfer()? {
             bail!("--fast is not supported for route {route}; use Standard Transfer");
         }
         let max_fee_usdc = if !fast.value && cli_fast == Some(false) {
@@ -169,7 +165,9 @@ where
             OutputMode::Human,
             "human",
         );
-        let receive_polling = ReceivePolling::from_overrides(
+        let receive_polling = receive_polling_override(
+            route.cctp_route().destination_chain(),
+            fast.value,
             args.receive_attempts.or(file.receive_attempts),
             args.receive_interval_secs.or(file.receive_interval_secs),
         )?;
@@ -574,7 +572,7 @@ pub(crate) struct BridgeConfig {
     pub(crate) recipient: RecipientConfig,
     pub(crate) usdc: Address,
     pub(crate) transfer: TransferRequest,
-    pub(crate) receive_polling: ReceivePolling,
+    pub(crate) receive_polling: Option<PollingConfig>,
     pub(crate) run_mode: BridgeRunMode,
     pub(crate) confirmation: ConfirmationPolicy,
     pub(crate) output: OutputMode,
@@ -647,57 +645,31 @@ impl ConfirmationPolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReceivePolling {
-    Default,
-    Attempts(NonZeroU32),
-    Interval(NonZeroU64),
-    AttemptsAndInterval {
-        attempts: NonZeroU32,
-        interval_secs: NonZeroU64,
-    },
-}
-
-impl ReceivePolling {
-    fn from_overrides(attempts: Option<u32>, interval_secs: Option<u64>) -> Result<Self> {
-        match (attempts, interval_secs) {
-            (None, None) => Ok(Self::Default),
-            (Some(attempts), None) => Ok(Self::Attempts(receive_attempts(attempts)?)),
-            (None, Some(interval_secs)) => {
-                Ok(Self::Interval(receive_interval_secs(interval_secs)?))
-            }
-            (Some(attempts), Some(interval_secs)) => Ok(Self::AttemptsAndInterval {
-                attempts: receive_attempts(attempts)?,
-                interval_secs: receive_interval_secs(interval_secs)?,
-            }),
-        }
+fn receive_polling_override(
+    destination: alloy_chains::NamedChain,
+    fast: bool,
+    attempts: Option<u32>,
+    interval_secs: Option<u64>,
+) -> Result<Option<PollingConfig>> {
+    if attempts.is_none() && interval_secs.is_none() {
+        return Ok(None);
     }
 
-    pub(crate) fn attempts(self) -> Option<u32> {
-        match self {
-            Self::Default | Self::Interval(_) => None,
-            Self::Attempts(attempts) | Self::AttemptsAndInterval { attempts, .. } => {
-                Some(attempts.get())
-            }
-        }
-    }
-
-    pub(crate) fn interval_secs(self) -> Option<u64> {
-        match self {
-            Self::Default | Self::Attempts(_) => None,
-            Self::Interval(interval_secs) | Self::AttemptsAndInterval { interval_secs, .. } => {
-                Some(interval_secs.get())
-            }
-        }
-    }
-}
-
-fn receive_attempts(value: u32) -> Result<NonZeroU32> {
-    NonZeroU32::new(value).ok_or_else(|| eyre!("--receive-attempts must be greater than 0"))
-}
-
-fn receive_interval_secs(value: u64) -> Result<NonZeroU64> {
-    NonZeroU64::new(value).ok_or_else(|| eyre!("--receive-interval-secs must be greater than 0"))
+    // Partial overrides retain CctpV2Bridge::wait_for_receive defaults, not
+    // PollingConfig::default(), which is for attestation polling.
+    let interval = match interval_secs {
+        Some(seconds) => seconds,
+        None if fast => match destination.fast_transfer_confirmation_time_seconds() {
+            Ok(seconds) => seconds,
+            // Fast burns may target chains without a fast source time estimate.
+            Err(CctpError::FastTransferUnsupported { .. }) => 5,
+            Err(error) => return Err(error.into()),
+        },
+        None => destination.standard_transfer_confirmation_time_seconds()?,
+    };
+    PollingConfig::try_new(attempts.unwrap_or(60), interval)
+        .map(Some)
+        .wrap_err("--receive-attempts and --receive-interval-secs must be greater than 0")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -746,13 +718,11 @@ fn transfer_request(fast: bool, max_fee_usdc: Option<&Sourced<String>>) -> Resul
 mod tests {
     use super::*;
     use crate::BridgeArgs;
-    use crate::routes::ETHEREUM_SEPOLIA_USDC;
     use crate::wallet::{RelayConfig, RelayFallbackConfig, WalletConfig};
     use alloy::primitives::{U256, address};
     use alloy_chains::NamedChain;
     use std::{
         collections::HashMap,
-        num::{NonZeroU32, NonZeroU64},
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -933,7 +903,10 @@ mod tests {
         assert_eq!(config.route.destination_label(), "Base Sepolia testnet");
         assert_eq!(config.route.source_chain_id(), 11_155_111);
         assert_eq!(config.route.destination_chain_id(), 84_532);
-        assert_eq!(config.usdc, ETHEREUM_SEPOLIA_USDC);
+        assert_eq!(
+            config.usdc,
+            address!("1c7D4B196Cb0C7B01d743Fbc6116a902379C7238")
+        );
         assert_eq!(
             config.rpc.source.as_str(),
             "https://ethereum-sepolia.example/"
@@ -1215,12 +1188,7 @@ receive_interval_secs = 7
         );
         assert_eq!(
             config.receive_polling,
-            ReceivePolling::AttemptsAndInterval {
-                attempts: NonZeroU32::new(3)
-                    .expect("literal non-zero receive attempts should construct"),
-                interval_secs: NonZeroU64::new(7)
-                    .expect("literal non-zero receive interval should construct")
-            }
+            Some(PollingConfig::try_new(3, 7).expect("nonzero polling overrides are valid"))
         );
         assert_eq!(
             config.provenance.route,
@@ -1256,35 +1224,35 @@ receive_interval_secs = 7
     }
 
     #[test]
-    fn receive_polling_resolves_default_and_partial_overrides() {
+    fn receive_polling_resolves_default_and_partial_overrides() -> Result<()> {
+        let ethereum = NamedChain::Mainnet;
+        assert_eq!(receive_polling_override(ethereum, false, None, None)?, None);
         assert_eq!(
-            ReceivePolling::from_overrides(None, None)
-                .expect("absent receive polling overrides should use defaults"),
-            ReceivePolling::Default
+            receive_polling_override(ethereum, false, Some(3), None)?,
+            Some(PollingConfig::try_new(3, 19 * 60)?)
         );
         assert_eq!(
-            ReceivePolling::from_overrides(Some(3), None)
-                .expect("non-zero receive attempts override should resolve"),
-            ReceivePolling::Attempts(
-                NonZeroU32::new(3).expect("literal non-zero receive attempts should construct")
-            )
+            receive_polling_override(NamedChain::BaseSepolia, true, Some(3), None)?,
+            Some(PollingConfig::try_new(3, 8)?)
         );
         assert_eq!(
-            ReceivePolling::from_overrides(None, Some(7))
-                .expect("non-zero receive interval override should resolve"),
-            ReceivePolling::Interval(
-                NonZeroU64::new(7).expect("literal non-zero receive interval should construct")
-            )
+            receive_polling_override(NamedChain::Hyperliquid, true, Some(3), None)?,
+            Some(PollingConfig::try_new(3, 5)?)
         );
+        assert_eq!(
+            receive_polling_override(ethereum, false, None, Some(7))?,
+            Some(PollingConfig::try_new(60, 7)?)
+        );
+        Ok(())
     }
 
     #[test]
     fn receive_polling_rejects_zero_overrides() {
-        let attempts_err = ReceivePolling::from_overrides(Some(0), None)
+        let attempts_err = receive_polling_override(NamedChain::Mainnet, false, Some(0), None)
             .expect_err("zero receive attempts should be rejected");
         assert!(attempts_err.to_string().contains("--receive-attempts"));
 
-        let interval_err = ReceivePolling::from_overrides(None, Some(0))
+        let interval_err = receive_polling_override(NamedChain::Mainnet, false, None, Some(0))
             .expect_err("zero receive interval should be rejected");
         assert!(interval_err.to_string().contains("--receive-interval-secs"));
     }
