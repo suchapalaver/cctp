@@ -46,7 +46,7 @@ alloy = { version = "2.4", features = ["signer-trezor"] }
 alloy-chains = { version = "0.2.40", features = ["serde"] }
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
-cctp-rs = "9"
+cctp-rs = "9.0.1"
 dotenvy = "0.15"
 eyre = "0.6"
 rpassword = "7"
