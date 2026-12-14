@@ -46,19 +46,6 @@ impl std::fmt::Display for WalletRole {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WalletDerivationPath {
-    TrezorLive { account: u32 },
-}
-
-impl std::fmt::Display for WalletDerivationPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TrezorLive { account } => write!(f, "m/44'/60'/{account}'/0/0"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WalletAccount {
     pub(crate) role: WalletRole,
     pub(crate) wallet: WalletConfig,
@@ -67,10 +54,8 @@ pub(crate) struct WalletAccount {
 }
 
 impl WalletAccount {
-    pub(crate) const fn derivation_path(&self) -> WalletDerivationPath {
-        match self.wallet {
-            WalletConfig::Trezor { account } => WalletDerivationPath::TrezorLive { account },
-        }
+    pub(crate) fn derivation_path(&self) -> HDPath {
+        self.wallet.derivation_path()
     }
 
     pub(crate) fn chain_id(&self) -> u64 {
@@ -91,8 +76,12 @@ impl WalletConfig {
         }
     }
 
-    pub(crate) fn validate(self) -> Result<()> {
-        self.trezor_account_index().map(|_| ())
+    pub(crate) fn validate(self) -> Result<(), InvalidAddressIndex> {
+        // The high bit denotes a hardened child, not an address index.
+        match self {
+            Self::Trezor { account } if account >= 1 << 31 => Err(InvalidAddressIndex(account)),
+            Self::Trezor { .. } => Ok(()),
+        }
     }
 
     pub(crate) fn account_info(
@@ -109,19 +98,18 @@ impl WalletConfig {
         }
     }
 
-    fn trezor_account_index(self) -> Result<usize> {
+    fn derivation_path(self) -> HDPath {
+        const { assert!(usize::BITS >= u32::BITS) };
         match self {
-            Self::Trezor { account } => {
-                usize::try_from(account).wrap_err("Trezor account index is too large")
-            }
+            Self::Trezor { account } => HDPath::TrezorLive(account as usize),
         }
     }
 
     async fn trezor_signer(self, chain_id: u64) -> Result<TrezorSigner> {
         match self {
             Self::Trezor { .. } => {
-                let account_index = self.trezor_account_index()?;
-                let derivation = HDPath::TrezorLive(account_index);
+                self.validate()?;
+                let derivation = self.derivation_path();
                 match TrezorSigner::new(derivation.clone(), Some(chain_id)).await {
                     Err(TrezorError::Client(trezor_client::Error::UnsupportedNetwork)) => {
                         crate::trezor_pin::unlock_for_address_read()?;
@@ -135,6 +123,10 @@ impl WalletConfig {
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Trezor address index {0} is outside the non-hardened range 0..=2147483647")]
+pub(crate) struct InvalidAddressIndex(u32);
 
 impl std::fmt::Display for WalletConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -184,7 +176,7 @@ impl RelayConfig {
         }
     }
 
-    pub(crate) fn validate(self) -> Result<()> {
+    pub(crate) fn validate(self) -> Result<(), InvalidAddressIndex> {
         self.wallet().validate()
     }
 }
@@ -353,15 +345,33 @@ mod tests {
         assert_eq!(account.role, WalletRole::SourceBurn);
         assert_eq!(account.wallet, wallet);
         assert_eq!(
-            account.derivation_path(),
-            WalletDerivationPath::TrezorLive { account: 3 }
+            account.derivation_path().to_string(),
+            HDPath::TrezorLive(3).to_string()
         );
-        assert_eq!(account.derivation_path().to_string(), "m/44'/60'/3'/0/0");
+        assert_eq!(account.derivation_path().to_string(), "m/44'/60'/0'/0/3");
         assert_eq!(account.chain_label(), "Ethereum mainnet");
         assert_eq!(account.chain.named_chain(), NamedChain::Mainnet);
         assert_eq!(account.chain, ChainArg::Ethereum);
         assert_eq!(account.chain_id(), 1);
         assert_eq!(account.address, address);
+    }
+
+    #[test]
+    fn only_non_hardened_trezor_address_indices_are_valid() {
+        assert!(
+            WalletConfig::Trezor {
+                account: 0x7fff_ffff
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            WalletConfig::Trezor {
+                account: 0x8000_0000
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

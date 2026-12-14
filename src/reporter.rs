@@ -461,8 +461,10 @@ impl ConfiguredReporter {
                         if let Progress::Intent(_, account) = progress {
                             writeln!(
                                 out,
-                                "Self-relay only. Gas payer: {} ({})",
-                                account.address, account.wallet
+                                "Self-relay only. Gas payer: {} ({}, {})",
+                                account.address,
+                                account.wallet,
+                                account.derivation_path()
                             )?;
                         }
                     }
@@ -503,8 +505,7 @@ fn recovery_event(
             data["finality"] = json!(burn.finality);
             data["message_transmitter"] = json!(contract);
             if let Progress::Intent(_, account) = progress {
-                data["gas_payer"] =
-                    json!({"address": account.address, "wallet": account.wallet.to_string()});
+                data["gas_payer"] = json!(JsonWalletAccount(account));
                 "recovery_intent"
             } else {
                 "ready_to_mint"

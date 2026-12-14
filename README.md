@@ -165,6 +165,11 @@ chain gas only if fallback self-relay is needed.
 The fallback signer defaults to `--trezor-account`, but can be selected
 independently with `--relay-trezor-account`.
 
+Both flags select the final address index `N` in `m/44'/60'/0'/0/N`, not a
+different hardened account. For example, `--trezor-account 3` selects
+`m/44'/60'/0'/0/3`. Use `--dry-run` and compare the displayed path and
+address with your wallet before signing.
+
 To skip the relayer wait and self-relay immediately, add `--self-relay`.
 
 Supported routes are explicit CLI catalog entries:

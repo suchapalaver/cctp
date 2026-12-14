@@ -114,11 +114,11 @@ struct BridgeArgs {
     #[arg(long, value_enum)]
     wallet: Option<WalletKind>,
 
-    /// Trezor Live account index: m/44'/60'/account'/0/0.
+    /// Trezor address index N: m/44'/60'/0'/0/N.
     #[arg(long)]
     trezor_account: Option<u32>,
 
-    /// Trezor Live account index used only for --self-relay on the destination chain.
+    /// Trezor address index N for destination gas, including fallback: m/44'/60'/0'/0/N.
     ///
     /// Defaults to --trezor-account when omitted.
     #[arg(long)]
@@ -1316,6 +1316,7 @@ mod tests {
     #[test]
     fn json_reporter_emits_machine_readable_intent_and_outcome_events() {
         let mut args = sample_args();
+        args.trezor_account = Some(3);
         args.self_relay = Some(true);
         args.relay_trezor_account = Some(2);
         args.output = Some(OutputMode::Json);
@@ -1392,6 +1393,14 @@ mod tests {
         assert_eq!(events[2]["data"]["burn_tx"], burn_tx);
         assert_eq!(events[2]["data"]["route"]["source"]["chain_id"], 1);
         assert_eq!(events[0]["event"].as_str(), Some("bridge_intent"));
+        assert_eq!(
+            events[0]["data"]["signer"]["derivation_path"],
+            "m/44'/60'/0'/0/3"
+        );
+        assert_eq!(
+            events[0]["data"]["relay_signer"]["derivation_path"],
+            "m/44'/60'/0'/0/2"
+        );
         assert_eq!(
             events[0]["data"]["route"]["source"]["cli"].as_str(),
             Some("ethereum")
