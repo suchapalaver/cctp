@@ -14,7 +14,7 @@ use crate::config::{
 use crate::provider::{BridgeContracts, ProviderChainCheck, ProviderValidation};
 use crate::recovery::Progress;
 use crate::routes::RouteConfig;
-use crate::wallet::{ResolvedRelay, WalletAccount};
+use crate::wallet::{ResolvedRelay, WalletAccount, WalletConfig};
 use crate::{
     ApprovalOutcome, BridgeOutcome, CompletionOutcome, FastFeeCapSource, ResolvedTransferMode,
     mode_label,
@@ -113,6 +113,15 @@ impl Reporter for ConfiguredReporter {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HumanReporter;
+
+fn wallet_label(wallet: WalletConfig) -> String {
+    match wallet {
+        WalletConfig::Trezor { account: index } => {
+            let number = u64::from(index) + 1;
+            format!("Trezor ETH address #{number} (index {index})")
+        }
+    }
+}
 
 pub(crate) trait Reporter {
     fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()>;
@@ -232,7 +241,7 @@ impl HumanReporter {
 
     fn report_wallet_account(&self, label: &str, account: &WalletAccount) {
         println!("{label} role: {}", account.role);
-        println!("{label} wallet: {}", account.wallet);
+        println!("{label} wallet: {}", wallet_label(account.wallet));
         println!("{label} derivation: {}", account.derivation_path());
         println!(
             "{label} chain: {} (chain id {})",
@@ -461,11 +470,11 @@ impl ConfiguredReporter {
                         if let Progress::Intent(_, account) = progress {
                             writeln!(
                                 out,
-                                "Self-relay only. Gas payer: {} ({}, {})",
-                                account.address,
-                                account.wallet,
-                                account.derivation_path()
+                                "Self-relay only. Gas payer: {} at {}",
+                                wallet_label(account.wallet),
+                                account.address
                             )?;
+                            writeln!(out, "Gas payer derivation: {}", account.derivation_path())?;
                         }
                     }
                     Progress::Submitted(hash) => {
@@ -1016,5 +1025,22 @@ fn json_bridge_outcome(outcome: &BridgeOutcome) -> JsonBridgeOutcome {
             burn: outcome.burn_tx,
             mint: mint_tx,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trezor_labels_pair_device_numbers_with_cli_indices() {
+        assert_eq!(
+            wallet_label(WalletConfig::Trezor { account: 0 }),
+            "Trezor ETH address #1 (index 0)"
+        );
+        assert_eq!(
+            wallet_label(WalletConfig::Trezor { account: 1 }),
+            "Trezor ETH address #2 (index 1)"
+        );
     }
 }
