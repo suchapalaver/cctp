@@ -9,13 +9,14 @@ use eyre::{Result, WrapErr, bail, eyre};
 use url::Url;
 
 use crate::chain::ChainArg;
+use crate::config::RpcArgs;
 use crate::config::{
     BASE_SEPOLIA_RPC_ENV, BridgeConfig, BridgeConfigFile, ConfigValueSource, ETHEREUM_RPC_ENV,
     ETHEREUM_SEPOLIA_RPC_ENV, EnvSource, HYPEREVM_RPC_ENV, sourced_required_cli_env_file,
 };
 use crate::routes::RouteConfig;
 use crate::wallet::{RelaySignerRuntime, TrezorWalletService, WalletService};
-use crate::{BridgeArgs, BridgeRuntime, CctpBridgeRuntime};
+use crate::{BridgeRuntime, CctpBridgeRuntime};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RpcEndpoints {
@@ -76,7 +77,7 @@ impl ChainEndpointCatalog {
     pub(crate) fn resolve_route<E>(
         &self,
         route: &RouteConfig,
-        args: &BridgeArgs,
+        args: &RpcArgs,
         file: &BridgeConfigFile,
         env: &E,
     ) -> Result<ResolvedChainRpcEndpoints>
@@ -92,7 +93,7 @@ impl ChainEndpointCatalog {
     fn resolve_endpoint<E>(
         &self,
         chain: ChainArg,
-        args: &BridgeArgs,
+        args: &RpcArgs,
         file: &BridgeConfigFile,
         env: &E,
     ) -> Result<ResolvedChainRpcEndpoint>
@@ -144,7 +145,7 @@ struct ChainEndpoint {
 }
 
 impl ChainEndpoint {
-    fn cli_value(self, args: &BridgeArgs) -> Option<String> {
+    fn cli_value(self, args: &RpcArgs) -> Option<String> {
         match self.chain {
             ChainArg::Ethereum => args.ethereum_rpc.clone(),
             ChainArg::HyperEvm => args.hyperevm_rpc.clone(),
@@ -177,8 +178,8 @@ pub(crate) struct ResolvedChainRpcEndpoint {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BridgeProviders {
-    source: DynProvider,
-    destination: DynProvider,
+    pub(crate) source: DynProvider,
+    pub(crate) destination: DynProvider,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -220,14 +221,7 @@ impl ProviderService<TrezorWalletService> for AlloyProviderService {
     type Runtime = CctpBridgeRuntime<DynProvider>;
 
     fn read_only_providers(&self, config: &BridgeConfig) -> BridgeProviders {
-        BridgeProviders {
-            source: ProviderBuilder::new()
-                .connect_http(config.rpc.source.clone())
-                .erased(),
-            destination: ProviderBuilder::new()
-                .connect_http(config.rpc.destination.clone())
-                .erased(),
-        }
+        BridgeProviders::read_only(&config.rpc)
     }
 
     fn bridge_providers(
@@ -294,18 +288,35 @@ impl ProviderValidationService<BridgeProviders> for AlloyProviderValidationServi
         config: &BridgeConfig,
         providers: &BridgeProviders,
     ) -> Result<ProviderValidation> {
-        let source_chain_id = providers
+        providers.validate(config.route).await
+    }
+}
+
+impl BridgeProviders {
+    pub(crate) fn read_only(rpc: &RpcEndpoints) -> Self {
+        Self {
+            source: ProviderBuilder::new()
+                .connect_http(rpc.source.clone())
+                .erased(),
+            destination: ProviderBuilder::new()
+                .connect_http(rpc.destination.clone())
+                .erased(),
+        }
+    }
+
+    pub(crate) async fn validate(&self, route: RouteConfig) -> Result<ProviderValidation> {
+        let source_chain_id = self
             .source
             .get_chain_id()
             .await
             .wrap_err("failed to read source RPC chain ID")?;
-        let destination_chain_id = providers
+        let destination_chain_id = self
             .destination
             .get_chain_id()
             .await
             .wrap_err("failed to read destination RPC chain ID")?;
 
-        ProviderValidation::new(config.route, source_chain_id, destination_chain_id)
+        ProviderValidation::new(route, source_chain_id, destination_chain_id)
     }
 }
 
@@ -450,32 +461,6 @@ mod tests {
         }
     }
 
-    fn empty_args() -> BridgeArgs {
-        BridgeArgs {
-            config: None,
-            from: None,
-            to: None,
-            amount: None,
-            recipient: None,
-            ethereum_rpc: None,
-            hyperevm_rpc: None,
-            ethereum_sepolia_rpc: None,
-            base_sepolia_rpc: None,
-            wallet: None,
-            trezor_account: None,
-            relay_trezor_account: None,
-            usdc: None,
-            fast: None,
-            max_fee_usdc: None,
-            self_relay: None,
-            receive_attempts: None,
-            receive_interval_secs: None,
-            dry_run: None,
-            yes: false,
-            output: None,
-        }
-    }
-
     fn supported_route_config() -> RouteConfig {
         ROUTE_CATALOG
             .resolve(ChainArg::Ethereum, ChainArg::HyperEvm)
@@ -491,9 +476,11 @@ mod tests {
     #[test]
     fn endpoint_catalog_resolves_route_endpoint_roles_and_provenance() {
         let route = supported_route_config();
-        let mut args = empty_args();
-        args.ethereum_rpc = Some("https://source.example".to_owned());
-        args.hyperevm_rpc = Some("https://destination.example".to_owned());
+        let args = RpcArgs {
+            ethereum_rpc: Some("https://source.example".to_owned()),
+            hyperevm_rpc: Some("https://destination.example".to_owned()),
+            ..Default::default()
+        };
 
         let endpoints = CHAIN_ENDPOINT_CATALOG
             .resolve_route(
@@ -521,9 +508,11 @@ mod tests {
     #[test]
     fn endpoint_catalog_resolves_testnet_endpoint_roles_and_provenance() {
         let route = testnet_route_config();
-        let mut args = empty_args();
-        args.ethereum_sepolia_rpc = Some("https://source-testnet.example".to_owned());
-        args.base_sepolia_rpc = Some("https://destination-testnet.example".to_owned());
+        let args = RpcArgs {
+            ethereum_sepolia_rpc: Some("https://source-testnet.example".to_owned()),
+            base_sepolia_rpc: Some("https://destination-testnet.example".to_owned()),
+            ..Default::default()
+        };
 
         let endpoints = CHAIN_ENDPOINT_CATALOG
             .resolve_route(
@@ -554,8 +543,10 @@ mod tests {
     #[test]
     fn endpoint_catalog_maps_testnet_sources_by_chain_after_precedence() {
         let route = testnet_route_config();
-        let mut args = empty_args();
-        args.base_sepolia_rpc = Some("https://cli.base-sepolia.example".to_owned());
+        let args = RpcArgs {
+            base_sepolia_rpc: Some("https://cli.base-sepolia.example".to_owned()),
+            ..Default::default()
+        };
         let mut file = BridgeConfigFile::default();
         file.ethereum_sepolia_rpc = Some("https://file.ethereum-sepolia.example".to_owned());
         file.base_sepolia_rpc = Some("https://file.base-sepolia.example".to_owned());
@@ -590,8 +581,10 @@ mod tests {
     #[test]
     fn endpoint_catalog_maps_sources_by_chain_after_precedence() {
         let route = supported_route_config();
-        let mut args = empty_args();
-        args.hyperevm_rpc = Some("https://cli.hyperevm.example".to_owned());
+        let args = RpcArgs {
+            hyperevm_rpc: Some("https://cli.hyperevm.example".to_owned()),
+            ..Default::default()
+        };
         let mut file = BridgeConfigFile::default();
         file.ethereum_rpc = Some("https://file.ethereum.example".to_owned());
         file.hyperevm_rpc = Some("https://file.hyperevm.example".to_owned());
@@ -626,9 +619,11 @@ mod tests {
     #[test]
     fn endpoint_catalog_reports_chain_specific_parse_error() {
         let route = supported_route_config();
-        let mut args = empty_args();
-        args.ethereum_rpc = Some("not a url".to_owned());
-        args.hyperevm_rpc = Some("https://destination.example".to_owned());
+        let args = RpcArgs {
+            ethereum_rpc: Some("not a url".to_owned()),
+            hyperevm_rpc: Some("https://destination.example".to_owned()),
+            ..Default::default()
+        };
 
         let error = CHAIN_ENDPOINT_CATALOG
             .resolve_route(

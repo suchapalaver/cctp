@@ -49,6 +49,7 @@ clap = { version = "4.5", features = ["derive"] }
 cctp-rs = "9.0.1"
 dotenvy = "0.15"
 eyre = "0.6"
+reqwest = { version = "0.13", features = ["json"] }
 rpassword = "7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

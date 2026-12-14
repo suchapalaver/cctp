@@ -1315,6 +1315,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "eyre",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",

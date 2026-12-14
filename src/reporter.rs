@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use alloy::primitives::{Address, TxHash, U256};
-use cctp_rs::{DomainId, FeeBps, UsdcAmount};
+use cctp_rs::{CctpV2, DomainId, FeeBps, UsdcAmount};
 use eyre::{Result, WrapErr};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
@@ -12,6 +12,7 @@ use crate::config::{
     RpcEndpointProvenance,
 };
 use crate::provider::{BridgeContracts, ProviderChainCheck, ProviderValidation};
+use crate::recovery::Progress;
 use crate::routes::RouteConfig;
 use crate::wallet::{ResolvedRelay, WalletAccount};
 use crate::{
@@ -74,6 +75,13 @@ impl ConfiguredReporter {
 }
 
 impl Reporter for ConfiguredReporter {
+    fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()> {
+        match self {
+            Self::Human(reporter) => reporter.report_burn(route, burn_tx),
+            Self::Json(reporter) => reporter.report_burn(route, burn_tx),
+        }
+    }
+
     fn report_intent(&self, intent: &BridgeIntent) -> Result<()> {
         match self {
             Self::Human(reporter) => Reporter::report_intent(reporter, intent),
@@ -107,6 +115,8 @@ impl Reporter for ConfiguredReporter {
 pub(crate) struct HumanReporter;
 
 pub(crate) trait Reporter {
+    fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()>;
+
     fn report_intent(&self, intent: &BridgeIntent) -> Result<()>;
 
     fn report_dry_run_complete(&self) -> Result<()>;
@@ -117,6 +127,19 @@ pub(crate) trait Reporter {
 }
 
 impl Reporter for HumanReporter {
+    fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()> {
+        let mut out = io::stdout().lock();
+        writeln!(out, "Burn submitted: {burn_tx}")?;
+        writeln!(
+            out,
+            "Check status: cctp status --from {} --to {} --burn-tx {burn_tx}",
+            route.from(),
+            route.to()
+        )?;
+        out.flush()?;
+        Ok(())
+    }
+
     fn report_intent(&self, intent: &BridgeIntent) -> Result<()> {
         HumanReporter::report_intent(self, intent);
         Ok(())
@@ -322,6 +345,13 @@ impl<S> Reporter for JsonReporter<S>
 where
     S: JsonReportSink,
 {
+    fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()> {
+        self.report_event(JsonReportEvent::BurnSubmitted {
+            route: JsonRoute(route),
+            burn_tx,
+        })
+    }
+
     fn report_intent(&self, intent: &BridgeIntent) -> Result<()> {
         self.report_event(JsonReportEvent::BridgeIntent(Box::new(json_bridge_intent(
             intent,
@@ -372,7 +402,8 @@ impl JsonReportSink for StdoutJsonReportSink {
     {
         let mut stdout = io::stdout().lock();
         serde_json::to_writer(&mut stdout, event).wrap_err("failed to write JSON report")?;
-        writeln!(stdout).wrap_err("failed to finish JSON report line")
+        writeln!(stdout).wrap_err("failed to finish JSON report line")?;
+        stdout.flush().wrap_err("failed to flush JSON report")
     }
 }
 
@@ -382,7 +413,113 @@ enum JsonReportEvent {
     BridgeIntent(Box<JsonBridgeIntent>),
     DryRunComplete(JsonDryRunComplete),
     WorkflowStart(JsonWorkflowStart),
+    BurnSubmitted { route: JsonRoute, burn_tx: TxHash },
     BridgeOutcome(Box<JsonBridgeOutcome>),
+}
+
+impl ConfiguredReporter {
+    pub(crate) fn report_recovery(
+        &self,
+        config: &crate::config::BurnConfig,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        let route = config.route;
+        let burn_tx = config.burn_tx;
+        let contract = route
+            .cctp_route()
+            .destination_chain()
+            .message_transmitter_v2_address()?;
+        match self {
+            Self::Human(_) => {
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "{route} (chain {} -> {}), burn {burn_tx}",
+                    route.source_chain_id(),
+                    route.destination_chain_id()
+                )?;
+                match progress {
+                    Progress::AwaitingReceipt => writeln!(
+                        out,
+                        "No source receipt yet. Check the hash and retry status; do not repeat the burn."
+                    )?,
+                    Progress::AwaitingAttestation => {
+                        writeln!(out, "Burn confirmed. Waiting for Circle attestation.")?
+                    }
+                    Progress::AlreadyReceived => {
+                        writeln!(out, "Already received on the destination. No mint needed.")?
+                    }
+                    Progress::Ready(burn) | Progress::Intent(burn, _) => {
+                        writeln!(
+                            out,
+                            "Ready to mint: {} USDC burned, {} USDC fee (cap {} USDC)",
+                            burn.amount, burn.fee, burn.max_fee
+                        )?;
+                        writeln!(out, "Recipient: {}", burn.recipient)?;
+                        writeln!(out, "Executed finality: {}", burn.finality)?;
+                        writeln!(out, "Destination MessageTransmitterV2: {contract}")?;
+                        if let Progress::Intent(_, account) = progress {
+                            writeln!(
+                                out,
+                                "Self-relay only. Gas payer: {} ({})",
+                                account.address, account.wallet
+                            )?;
+                        }
+                    }
+                    Progress::Submitted(hash) => {
+                        writeln!(out, "Destination mint submitted: {hash}")?
+                    }
+                    Progress::Confirmed(hash) => {
+                        writeln!(out, "Destination mint confirmed: {hash}")?
+                    }
+                }
+                out.flush()?;
+                Ok(())
+            }
+            Self::Json(reporter) => reporter
+                .sink
+                .write_json(&recovery_event(route, burn_tx, contract, progress)),
+        }
+    }
+}
+
+fn recovery_event(
+    route: RouteConfig,
+    burn_tx: TxHash,
+    contract: Address,
+    progress: Progress<'_>,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut data = json!({"route": JsonRoute(route), "burn_tx": burn_tx});
+    let event = match progress {
+        Progress::AwaitingReceipt => "awaiting_receipt",
+        Progress::AwaitingAttestation => "awaiting_attestation",
+        Progress::AlreadyReceived => "already_received",
+        Progress::Ready(burn) | Progress::Intent(burn, _) => {
+            data["amount"] = json!(json_usdc_amount(burn.amount));
+            data["fee"] = json!(json_usdc_amount(burn.fee));
+            data["max_fee"] = json!(json_usdc_amount(burn.max_fee));
+            data["recipient"] = json!(burn.recipient);
+            data["finality"] = json!(burn.finality);
+            data["message_transmitter"] = json!(contract);
+            if let Progress::Intent(_, account) = progress {
+                data["gas_payer"] =
+                    json!({"address": account.address, "wallet": account.wallet.to_string()});
+                "recovery_intent"
+            } else {
+                "ready_to_mint"
+            }
+        }
+        Progress::Submitted(hash) => {
+            data["mint_tx"] = json!(hash);
+            "mint_submitted"
+        }
+        Progress::Confirmed(hash) => {
+            data["mint_tx"] = json!(hash);
+            "mint_confirmed"
+        }
+    };
+    json!({"event":event,"data":data})
 }
 
 #[derive(Serialize)]
