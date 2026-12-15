@@ -79,7 +79,7 @@ enum Commands {
     Recover {
         #[command(flatten)]
         burn: config::BurnArgs,
-        /// Destination Trezor address index paying for gas.
+        /// Zero-based Trezor address index paying for destination gas (0 = ETH address #1).
         #[arg(long)]
         relay_trezor_account: u32,
     },
@@ -114,11 +114,11 @@ struct BridgeArgs {
     #[arg(long, value_enum)]
     wallet: Option<WalletKind>,
 
-    /// Trezor address index N: m/44'/60'/0'/0/N.
+    /// Zero-based Trezor address index N: m/44'/60'/0'/0/N (0 = ETH address #1).
     #[arg(long)]
     trezor_account: Option<u32>,
 
-    /// Trezor address index N for destination gas, including fallback: m/44'/60'/0'/0/N.
+    /// Zero-based Trezor address index N for destination gas, including fallback: m/44'/60'/0'/0/N.
     ///
     /// Defaults to --trezor-account when omitted.
     #[arg(long)]
@@ -1393,6 +1393,11 @@ mod tests {
         assert_eq!(events[2]["data"]["burn_tx"], burn_tx);
         assert_eq!(events[2]["data"]["route"]["source"]["chain_id"], 1);
         assert_eq!(events[0]["event"].as_str(), Some("bridge_intent"));
+        assert_eq!(events[0]["data"]["signer"]["wallet"], "trezor account 3");
+        assert_eq!(
+            events[0]["data"]["relay_signer"]["wallet"],
+            "trezor account 2"
+        );
         assert_eq!(
             events[0]["data"]["signer"]["derivation_path"],
             "m/44'/60'/0'/0/3"
