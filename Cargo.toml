@@ -7,7 +7,6 @@ authors = ["Joseph Livesey <jlivesey@gmail.com>"]
 description = "Trezor-backed CLI for bridging USDC with Circle CCTP via cctp-rs."
 license = "Apache-2.0"
 repository = "https://github.com/suchapalaver/cctp"
-homepage = "https://github.com/suchapalaver/cctp"
 readme = "README.md"
 keywords = ["cctp", "usdc", "circle", "bridge", "trezor"]
 categories = ["command-line-utilities", "finance"]
