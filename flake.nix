@@ -43,7 +43,7 @@
                 pkg-config
                 stdenv.cc
               ]
-              ++ lib.optionals stdenv.isLinux [
+              ++ lib.optionals stdenv.hostPlatform.isLinux [
                 libusb1
                 udev
               ];
