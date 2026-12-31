@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use alloy::primitives::{Address, TxHash, U256};
-use cctp_rs::{CctpV2, DomainId, FeeBps, UsdcAmount};
+use cctp_rs::{CctpV2, DomainId, FeeBps, PollingConfig, UsdcAmount};
 use eyre::{Result, WrapErr};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
@@ -29,6 +29,7 @@ pub(crate) struct BridgeIntent {
     pub(crate) amount: UsdcAmount,
     pub(crate) transfer: ResolvedTransferMode,
     pub(crate) relay: ResolvedRelay,
+    receive_polling: PollingConfig,
     pub(crate) provider_validation: ProviderValidation,
     pub(crate) contracts: BridgeContracts,
     pub(crate) provenance: BridgeConfigProvenance,
@@ -52,6 +53,7 @@ impl BridgeIntent {
             amount: config.amount,
             transfer,
             relay,
+            receive_polling: config.receive_polling.resolve(),
             provider_validation,
             contracts,
             provenance: config.provenance.clone(),
@@ -209,7 +211,16 @@ impl HumanReporter {
                 println!("Relay wallet source: {}", intent.provenance.relay_wallet);
             }
             ResolvedRelay::WaitForRelayer { fallback } => {
-                println!("Relay fallback: self-relay if the relayer wait expires");
+                let polling = intent.receive_polling;
+                println!(
+                    "Destination receipt checks: up to {} attempts at {}s intervals ({}s scheduled sleep plus RPC time)",
+                    polling.max_attempts(),
+                    polling.poll_interval_secs(),
+                    polling.total_timeout_secs()
+                );
+                println!(
+                    "If the wait expires, the fallback signer pays destination gas for any mint it submits."
+                );
                 self.report_wallet_account("Relay fallback", &fallback.account());
                 println!("Relay wallet source: {}", intent.provenance.relay_wallet);
             }
@@ -651,6 +662,13 @@ struct JsonFastFee {
 }
 
 #[derive(Serialize)]
+struct JsonReceiptSchedule {
+    #[serde(flatten)]
+    polling: PollingConfig,
+    scheduled_sleep_secs: u64,
+}
+
+#[derive(Serialize)]
 struct JsonRelayPolicy {
     mode: RelayMode,
     policy: &'static str,
@@ -658,6 +676,8 @@ struct JsonRelayPolicy {
     source: ConfigValueSource,
     destination_provider: JsonDestinationProvider,
     fallback: Option<JsonRelayFallbackPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receive_polling: Option<JsonReceiptSchedule>,
     #[serde(serialize_with = "serialize_display")]
     relay_wallet: RelayWalletProvenance,
 }
@@ -867,6 +887,16 @@ const fn relay_policy_label(relay: ResolvedRelay) -> &'static str {
 
 fn json_bridge_intent(intent: &BridgeIntent) -> JsonBridgeIntent {
     let relay_account = intent.relay.account();
+    let (fallback, receive_polling) = match intent.relay {
+        ResolvedRelay::WaitForRelayer { .. } => (
+            Some(JsonRelayFallbackPolicy::SelfRelaySigner),
+            Some(JsonReceiptSchedule {
+                polling: intent.receive_polling,
+                scheduled_sleep_secs: intent.receive_polling.total_timeout_secs(),
+            }),
+        ),
+        ResolvedRelay::SelfRelay { .. } => (None, None),
+    };
     JsonBridgeIntent {
         route: JsonRoute(intent.route),
         signer: json_wallet_account(&intent.source_account),
@@ -880,12 +910,8 @@ fn json_bridge_intent(intent: &BridgeIntent) -> JsonBridgeIntent {
             policy: relay_policy_label(intent.relay),
             source: intent.provenance.relay_mode,
             destination_provider: JsonDestinationProvider::SelfRelaySigner,
-            fallback: match intent.relay {
-                ResolvedRelay::WaitForRelayer { .. } => {
-                    Some(JsonRelayFallbackPolicy::SelfRelaySigner)
-                }
-                ResolvedRelay::SelfRelay { .. } => None,
-            },
+            fallback,
+            receive_polling,
             relay_wallet: intent.provenance.relay_wallet,
         },
         provider_checks: JsonProviderChecks {

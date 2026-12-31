@@ -18,8 +18,8 @@ use alloy::{
 };
 use async_trait::async_trait;
 use cctp_rs::{
-    AttestationBytes, CctpV2Bridge, DomainId, MintResult, PollingConfig, TransferFee, TransferMode,
-    UsdcAmount,
+    AttestationBytes, CctpError, CctpV2Bridge, DomainId, MintResult, PollingConfig, ReceiptPolling,
+    TransferFee, TransferMode, UsdcAmount,
 };
 use clap::{Args, Parser, Subcommand};
 use eyre::{Result, WrapErr, bail, eyre};
@@ -146,8 +146,8 @@ struct BridgeArgs {
 
     /// Submit receiveMessage from the Trezor account on the destination chain.
     ///
-    /// Without this flag the CLI waits for any permissionless relayer to complete
-    /// the mint, which avoids requiring destination-chain gas in the Trezor account.
+    /// By default the CLI waits for a permissionless relayer first. If the wait
+    /// expires, the fallback signer pays destination gas for any mint it submits.
     #[arg(
         long,
         default_missing_value = "true",
@@ -383,7 +383,7 @@ struct BridgeWorkflowConfig {
     usdc: Address,
     transfer_mode: TransferMode,
     relay: WorkflowRelay,
-    receive_polling: Option<PollingConfig>,
+    receive_polling: ReceiptPolling,
 }
 
 impl BridgeWorkflowConfig {
@@ -529,6 +529,28 @@ where
         })
     }
 
+    async fn mint_and_confirm(
+        &mut self,
+        message: Vec<u8>,
+        attestation: AttestationBytes,
+        submitter: Address,
+    ) -> Result<MintResult> {
+        let result = self
+            .runtime
+            .mint_if_needed(message, attestation, submitter)
+            .await
+            .wrap_err("failed to self-relay CCTP mint on destination chain")?;
+        if let MintResult::Minted(tx_hash) = result {
+            self.runtime
+                .wait_destination_receipt(tx_hash, "mint", 120, Duration::from_secs(2))
+                .await
+                .wrap_err_with(|| {
+                    format!("destination mint {tx_hash} was submitted but confirmation failed")
+                })?;
+        }
+        Ok(result)
+    }
+
     async fn complete(&mut self, submitted: SubmittedBurn) -> Result<BridgeOutcome> {
         let SubmittedBurn {
             token_messenger,
@@ -557,26 +579,12 @@ where
                     .await
                 {
                     Ok(()) => CompletionOutcome::RelayerCompleted,
-                    Err(wait_error) => {
-                        let submitter = fallback.submitter();
+                    Err(CctpError::ReceiveTimeout) => {
                         match self
-                            .runtime
-                            .mint_if_needed(message, attestation, submitter)
-                            .await
-                            .wrap_err_with(|| {
-                                format!(
-                                    "permissionless relayer did not complete before fallback and fallback self-relay failed: {wait_error}"
-                                )
-                            })? {
+                            .mint_and_confirm(message, attestation, fallback.submitter())
+                            .await?
+                        {
                             MintResult::Minted(tx_hash) => {
-                                self.runtime
-                                    .wait_destination_receipt(
-                                        tx_hash,
-                                        "mint",
-                                        120,
-                                        Duration::from_secs(2),
-                                    )
-                                    .await?;
                                 CompletionOutcome::FallbackSelfRelayMinted { tx_hash }
                             }
                             MintResult::AlreadyRelayed => {
@@ -584,21 +592,18 @@ where
                             }
                         }
                     }
+                    Err(error) => {
+                        return Err(error)
+                            .wrap_err("destination receipt check failed before self-relay");
+                    }
                 }
             }
             WorkflowRelay::SelfRelay { submitter } => {
                 match self
-                    .runtime
-                    .mint_if_needed(message, attestation, submitter)
-                    .await
-                    .wrap_err("failed to self-relay CCTP mint on destination chain")?
+                    .mint_and_confirm(message, attestation, submitter)
+                    .await?
                 {
-                    MintResult::Minted(tx_hash) => {
-                        self.runtime
-                            .wait_destination_receipt(tx_hash, "mint", 120, Duration::from_secs(2))
-                            .await?;
-                        CompletionOutcome::SelfRelayMinted { tx_hash }
-                    }
+                    MintResult::Minted(tx_hash) => CompletionOutcome::SelfRelayMinted { tx_hash },
                     MintResult::AlreadyRelayed => CompletionOutcome::SelfRelayAlreadyCompleted,
                 }
             }
@@ -638,8 +643,8 @@ pub(crate) trait BridgeRuntime {
     async fn wait_for_receive(
         &mut self,
         message: &[u8],
-        polling: Option<PollingConfig>,
-    ) -> Result<()>;
+        polling: ReceiptPolling,
+    ) -> cctp_rs::Result<()>;
 
     async fn mint_if_needed(
         &mut self,
@@ -727,9 +732,11 @@ where
     async fn wait_for_receive(
         &mut self,
         message: &[u8],
-        polling: Option<PollingConfig>,
-    ) -> Result<()> {
-        Ok(self.bridge.wait_for_receive(message, polling).await?)
+        polling: ReceiptPolling,
+    ) -> cctp_rs::Result<()> {
+        self.bridge
+            .wait_for_receive_with_policy(message, polling)
+            .await
     }
 
     async fn mint_if_needed(
@@ -1257,7 +1264,7 @@ mod tests {
     #[test]
     fn bridge_intent_captures_contracts_provider_checks_and_relay_account() {
         let mut args = sample_args();
-        args.self_relay = Some(true);
+        args.receive_attempts = Some(3);
         args.relay_trezor_account = Some(2);
         let config = empty_service().bridge_config(args).expect("valid config");
         let source_account = config.source_wallet.account_info(
@@ -1286,9 +1293,7 @@ mod tests {
             &config,
             source_account,
             recipient(),
-            ResolvedRelay::SelfRelay {
-                account: relay_account,
-            },
+            ResolvedRelay::from_config(config.relay, relay_account),
             provider_validation,
             contracts,
             ResolvedTransferMode::standard(),
@@ -1301,11 +1306,19 @@ mod tests {
             intent.amount,
             UsdcAmount::from_atomic(U256::from(1_250_000u64))
         );
+        assert_eq!(intent.relay.account(), relay_account);
+        let lines = SharedJsonLines::default();
+        JsonReporter::new(lines.clone())
+            .report_intent(&intent)
+            .expect("valid relay intent serializes");
+        let polling = config.receive_polling.resolve();
         assert_eq!(
-            intent.relay,
-            ResolvedRelay::SelfRelay {
-                account: relay_account
-            }
+            lines.json_values()[0]["data"]["relay_policy"]["receive_polling"],
+            serde_json::json!({
+                "max_attempts": 3,
+                "poll_interval_secs": polling.poll_interval_secs(),
+                "scheduled_sleep_secs": polling.total_timeout_secs(),
+            })
         );
         assert_eq!(intent.provider_validation, provider_validation);
         assert_eq!(intent.contracts, contracts);
@@ -1477,6 +1490,11 @@ mod tests {
             Some("self_relay_signer")
         );
         assert!(events[0]["data"]["relay_policy"]["fallback"].is_null());
+        assert!(
+            events[0]["data"]["relay_policy"]
+                .get("receive_polling")
+                .is_none()
+        );
         assert_eq!(
             events[0]["data"]["provenance"]["output"].as_str(),
             Some("CLI flag --output")
@@ -1978,14 +1996,7 @@ mod tests {
             allowance,
             ..Default::default()
         };
-        let mut workflow = mock_workflow(
-            WorkflowRelay::WaitForRelayer {
-                fallback: WorkflowRelayFallback::SelfRelay {
-                    submitter: relay_submitter,
-                },
-            },
-            runtime,
-        );
+        let mut workflow = mock_relayer_workflow(relay_submitter, runtime);
 
         let burn = workflow
             .submit_burn()
@@ -2017,21 +2028,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receipt_errors_stop_before_fallback() {
+        for error in [
+            CctpError::UnexpectedNonceStatus {
+                status: U256::from(2),
+            },
+            CctpError::Rpc(alloy::transports::RpcError::local_usage_str(
+                "receipt RPC failed",
+            )),
+        ] {
+            let cause = error.to_string();
+            let runtime = MockBridgeRuntime {
+                receive_result: Err(error),
+                ..Default::default()
+            };
+            let mut workflow = mock_relayer_workflow(source_sender(), runtime);
+            let burn = workflow
+                .submit_burn()
+                .await
+                .expect("mock burn is submitted");
+            let err = workflow
+                .complete(burn)
+                .await
+                .expect_err("a failed read must stop the workflow");
+            assert_eq!(
+                err.downcast_ref::<CctpError>()
+                    .expect("SDK cause is preserved")
+                    .to_string(),
+                cause
+            );
+            assert!(err.to_string().contains("destination receipt check failed"));
+            assert_eq!(workflow.runtime.calls.last(), Some(&"wait_for_receive"));
+            assert_eq!(workflow.runtime.last_mint_from, None);
+        }
+    }
+
+    #[tokio::test]
     async fn workflow_falls_back_to_self_relay_when_relayer_wait_expires() {
         let relay_submitter = address!("0000000000000000000000000000000000000003");
         let runtime = MockBridgeRuntime {
-            receive_completes: false,
+            receive_result: Err(CctpError::ReceiveTimeout),
             mint_result: MintResult::Minted(tx_hash(0x33)),
             ..Default::default()
         };
-        let mut workflow = mock_workflow(
-            WorkflowRelay::WaitForRelayer {
-                fallback: WorkflowRelayFallback::SelfRelay {
-                    submitter: relay_submitter,
-                },
-            },
-            runtime,
-        );
+        let mut workflow = mock_relayer_workflow(relay_submitter, runtime);
 
         let burn = workflow
             .submit_burn()
@@ -2058,6 +2098,64 @@ mod tests {
             ]
         );
         assert_eq!(workflow.runtime.last_mint_from, Some(relay_submitter));
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_fallback_retains_the_mint_hash_without_resubmitting() {
+        let mint = tx_hash(0x33);
+        let runtime = MockBridgeRuntime {
+            receive_result: Err(CctpError::ReceiveTimeout),
+            mint_result: MintResult::Minted(mint),
+            confirmation: Err(eyre!("pending receipt")),
+            ..Default::default()
+        };
+        let mut workflow = mock_relayer_workflow(source_sender(), runtime);
+        let burn = workflow
+            .submit_burn()
+            .await
+            .expect("mock burn is submitted");
+        let err = workflow
+            .complete(burn)
+            .await
+            .expect_err("a pending mint is not completion");
+        assert!(err.to_string().contains(&mint.to_string()));
+        assert_eq!(err.root_cause().to_string(), "pending receipt");
+        for action in ["burn", "mint_if_needed", "wait_destination_receipt"] {
+            assert_eq!(
+                workflow
+                    .runtime
+                    .calls
+                    .iter()
+                    .filter(|&&call| call == action)
+                    .count(),
+                1,
+                "{action}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_recognizes_a_relayer_winning_after_timeout() {
+        let runtime = MockBridgeRuntime {
+            receive_result: Err(CctpError::ReceiveTimeout),
+            mint_result: MintResult::AlreadyRelayed,
+            ..Default::default()
+        };
+        let mut workflow = mock_relayer_workflow(source_sender(), runtime);
+        let burn = workflow
+            .submit_burn()
+            .await
+            .expect("mock burn is submitted");
+        let outcome = workflow
+            .complete(burn)
+            .await
+            .expect("the external relay completed");
+        assert_eq!(
+            outcome.completion,
+            CompletionOutcome::FallbackSelfRelayAlreadyCompleted
+        );
+        assert_eq!(workflow.runtime.calls.last(), Some(&"mint_if_needed"));
+        assert!(!workflow.runtime.calls.contains(&"wait_destination_receipt"));
     }
 
     #[tokio::test]
@@ -2135,6 +2233,18 @@ mod tests {
             .expect("supported testnet route")
     }
 
+    fn mock_relayer_workflow(
+        submitter: Address,
+        runtime: MockBridgeRuntime,
+    ) -> BridgeWorkflow<MockBridgeRuntime> {
+        mock_workflow(
+            WorkflowRelay::WaitForRelayer {
+                fallback: WorkflowRelayFallback::SelfRelay { submitter },
+            },
+            runtime,
+        )
+    }
+
     fn mock_workflow(
         relay: WorkflowRelay,
         runtime: MockBridgeRuntime,
@@ -2145,7 +2255,7 @@ mod tests {
                 usdc: MAINNET_USDC,
                 transfer_mode: TransferMode::Standard,
                 relay,
-                receive_polling: Some(
+                receive_polling: ReceiptPolling::Custom(
                     PollingConfig::try_new(1, 1)
                         .expect("one attempt with a one-second interval is valid"),
                 ),
@@ -2163,7 +2273,8 @@ mod tests {
         message: Vec<u8>,
         attestation: AttestationBytes,
         mint_result: MintResult,
-        receive_completes: bool,
+        receive_result: cctp_rs::Result<()>,
+        confirmation: Result<()>,
         calls: Vec<&'static str>,
         last_mint_from: Option<Address>,
     }
@@ -2177,7 +2288,8 @@ mod tests {
                 message: MOCK_MESSAGE.to_vec(),
                 attestation: vec![0xdd],
                 mint_result: MintResult::AlreadyRelayed,
-                receive_completes: true,
+                receive_result: Ok(()),
+                confirmation: Ok(()),
                 calls: Vec::new(),
                 last_mint_from: None,
             }
@@ -2231,14 +2343,10 @@ mod tests {
         async fn wait_for_receive(
             &mut self,
             _message: &[u8],
-            _polling: Option<PollingConfig>,
-        ) -> Result<()> {
+            _polling: ReceiptPolling,
+        ) -> cctp_rs::Result<()> {
             self.calls.push("wait_for_receive");
-            if self.receive_completes {
-                Ok(())
-            } else {
-                bail!("destination receive status was not observed");
-            }
+            std::mem::replace(&mut self.receive_result, Ok(()))
         }
 
         async fn mint_if_needed(
@@ -2271,7 +2379,7 @@ mod tests {
             _interval: Duration,
         ) -> Result<()> {
             self.calls.push("wait_destination_receipt");
-            Ok(())
+            std::mem::replace(&mut self.confirmation, Ok(()))
         }
     }
 }
