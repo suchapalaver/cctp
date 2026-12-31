@@ -62,7 +62,7 @@ use wallet::{ResolvedRelay, TrezorWalletService, WalletKind, WalletService};
 const DEFAULT_FAST_FEE_BUFFER_PERCENT: u32 = 20;
 
 #[derive(Debug, Parser)]
-#[command(name = "cctp")]
+#[command(name = "cctp", version)]
 #[command(about = "Bridge USDC with cctp-rs and a Trezor-backed Alloy signer")]
 struct Cli {
     #[command(subcommand)]
