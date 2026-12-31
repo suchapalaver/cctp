@@ -158,10 +158,18 @@ cctp bridge \
   --max-fee-usdc 0.01
 ```
 
-By default the CLI waits for any relayer to complete the destination mint. If
-the relayer wait expires, it falls back to self-relay with the destination relay
-signer shown in the bridge intent. The fallback account must hold destination
-chain gas only if fallback self-relay is needed.
+After attestation, the CLI checks for a destination mint immediately. By
+default it checks up to 60 times, sleeping five seconds after each unused
+result, including the last. That schedules five minutes of sleep plus RPC
+time. Set `--receive-attempts` or `--receive-interval-secs` independently
+to change the schedule. The bridge intent shows the schedule before signing.
+
+With cctp-rs 9.1, Standard transfers to Ethereum can reach self-relay much
+sooner than the previous 19 hours of scheduled waits. Only an exhausted
+wait triggers automatic fallback. The fallback signer shown in the intent
+pays destination gas if it submits a mint. If a receipt check fails, use
+`status` with the existing burn hash before recovery. Do not burn again.
+
 The fallback signer defaults to `--trezor-account`, but can be selected
 independently with `--relay-trezor-account`.
 
