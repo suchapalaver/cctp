@@ -157,11 +157,11 @@ struct BridgeArgs {
     )]
     self_relay: Option<bool>,
 
-    /// Optional receive-status polling attempt override.
+    /// Maximum destination receipt checks before fallback.
     #[arg(long)]
     receive_attempts: Option<u32>,
 
-    /// Optional receive-status polling interval, in seconds.
+    /// Seconds to wait after each unused nonce result, including the last.
     #[arg(long)]
     receive_interval_secs: Option<u64>,
 
@@ -360,13 +360,21 @@ where
         let burn_tx = submitted.burn_tx;
         let outcome = async {
             self.reporter.report_burn(config.route, burn_tx)?;
-            let outcome = workflow.complete(submitted).await?;
+            let outcome = workflow
+                .complete(submitted, |progress| {
+                    self.reporter.report_progress(&intent, burn_tx, progress)
+                })
+                .await?;
             self.reporter.report_outcome(&outcome)?;
             Ok::<_, eyre::Report>(outcome)
-        }.await.wrap_err_with(|| format!(
-            "burn submitted: {burn_tx}; do not burn again. Check with cctp status --from {} --to {} --burn-tx {burn_tx}",
-            config.route.from(), config.route.to()
-        ))?;
+        }
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "Burn {burn_tx} submitted. Do not burn again. Check with {}",
+                reporter::status_command(config.route, burn_tx)
+            )
+        })?;
         Ok(BridgeRunResult::Executed(outcome))
     }
 }
@@ -466,6 +474,17 @@ struct BridgeWorkflow<R> {
     recipient: Address,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+enum BridgeProgress {
+    AwaitingAttestation,
+    WaitingForRelayer,
+    RelayWaitExpired,
+    RelayCheckFailed,
+    PreparingMint,
+    MintSubmitted { mint_tx: TxHash },
+}
+
 struct SubmittedBurn {
     token_messenger: Address,
     destination_domain: DomainId,
@@ -534,24 +553,32 @@ where
         message: Vec<u8>,
         attestation: AttestationBytes,
         submitter: Address,
+        report: &mut impl FnMut(BridgeProgress) -> Result<()>,
     ) -> Result<MintResult> {
+        report(BridgeProgress::PreparingMint)?;
         let result = self
             .runtime
             .mint_if_needed(message, attestation, submitter)
             .await
             .wrap_err("failed to self-relay CCTP mint on destination chain")?;
-        if let MintResult::Minted(tx_hash) = result {
+        if let MintResult::Minted(mint_tx) = result {
+            report(BridgeProgress::MintSubmitted { mint_tx })
+                .wrap_err_with(|| format!("destination mint submitted: {mint_tx}"))?;
             self.runtime
-                .wait_destination_receipt(tx_hash, "mint", 120, Duration::from_secs(2))
+                .wait_destination_receipt(mint_tx, "mint", 120, Duration::from_secs(2))
                 .await
                 .wrap_err_with(|| {
-                    format!("destination mint {tx_hash} was submitted but confirmation failed")
+                    format!("destination mint {mint_tx} was submitted but confirmation failed")
                 })?;
         }
         Ok(result)
     }
 
-    async fn complete(&mut self, submitted: SubmittedBurn) -> Result<BridgeOutcome> {
+    async fn complete(
+        &mut self,
+        submitted: SubmittedBurn,
+        mut report: impl FnMut(BridgeProgress) -> Result<()>,
+    ) -> Result<BridgeOutcome> {
         let SubmittedBurn {
             token_messenger,
             destination_domain,
@@ -562,6 +589,7 @@ where
             .wait_source_receipt(burn_tx, "burn", 120, Duration::from_secs(12))
             .await?;
 
+        report(BridgeProgress::AwaitingAttestation)?;
         let (message, attestation) = self
             .runtime
             .get_attestation(burn_tx, self.config.attestation_polling_config())
@@ -573,6 +601,7 @@ where
 
         let completion = match self.config.relay {
             WorkflowRelay::WaitForRelayer { fallback } => {
+                report(BridgeProgress::WaitingForRelayer)?;
                 match self
                     .runtime
                     .wait_for_receive(&message, self.config.receive_polling)
@@ -580,8 +609,14 @@ where
                 {
                     Ok(()) => CompletionOutcome::RelayerCompleted,
                     Err(CctpError::ReceiveTimeout) => {
+                        report(BridgeProgress::RelayWaitExpired)?;
                         match self
-                            .mint_and_confirm(message, attestation, fallback.submitter())
+                            .mint_and_confirm(
+                                message,
+                                attestation,
+                                fallback.submitter(),
+                                &mut report,
+                            )
                             .await?
                         {
                             MintResult::Minted(tx_hash) => {
@@ -593,6 +628,7 @@ where
                         }
                     }
                     Err(error) => {
+                        report(BridgeProgress::RelayCheckFailed)?;
                         return Err(error)
                             .wrap_err("destination receipt check failed before self-relay");
                     }
@@ -600,7 +636,7 @@ where
             }
             WorkflowRelay::SelfRelay { submitter } => {
                 match self
-                    .mint_and_confirm(message, attestation, submitter)
+                    .mint_and_confirm(message, attestation, submitter, &mut report)
                     .await?
                 {
                     MintResult::Minted(tx_hash) => CompletionOutcome::SelfRelayMinted { tx_hash },
@@ -1624,6 +1660,8 @@ mod tests {
                 "report_workflow_start",
                 "runtime",
                 "report_burn",
+                "attestation",
+                "relay_wait",
                 "report_outcome"
             ]
         );
@@ -1880,6 +1918,20 @@ mod tests {
             Ok(())
         }
 
+        fn report_progress(
+            &self,
+            _intent: &BridgeIntent,
+            _burn: TxHash,
+            progress: BridgeProgress,
+        ) -> Result<()> {
+            self.calls.push(match progress {
+                BridgeProgress::AwaitingAttestation => "attestation",
+                BridgeProgress::WaitingForRelayer => "relay_wait",
+                _ => "mint_progress",
+            });
+            Ok(())
+        }
+
         fn report_intent(&self, _intent: &BridgeIntent) -> Result<()> {
             self.calls.push("report_intent");
             Ok(())
@@ -1988,6 +2040,113 @@ mod tests {
         }
     }
 
+    fn relay_intent(mut args: BridgeArgs) -> Result<BridgeIntent> {
+        args.from = Some(ChainArg::HyperEvm);
+        args.to = Some(ChainArg::Ethereum);
+        args.relay_trezor_account = Some(3);
+        let config = empty_service().bridge_config(args)?;
+        let route = config.route;
+        let payer = config.relay.wallet().account_info(
+            WalletRole::DestinationRelay,
+            route.to(),
+            Address::repeat_byte(3),
+        );
+        Ok(BridgeIntent::new(
+            &config,
+            config.source_wallet.account_info(
+                WalletRole::SourceBurn,
+                route.from(),
+                source_sender(),
+            ),
+            recipient(),
+            ResolvedRelay::from_config(config.relay, payer),
+            ProviderValidation::new(route, 999, 1)?,
+            BridgeContracts {
+                destination_domain: DomainId::Ethereum,
+                ..mock_contracts()
+            },
+            ResolvedTransferMode::standard(),
+        ))
+    }
+
+    #[test]
+    fn single_check_never_promises_another_read() -> Result<()> {
+        let mut args = sample_args();
+        args.receive_attempts = Some(1);
+        args.receive_interval_secs = Some(12);
+        let intent = relay_intent(args)?;
+        let mut output = Vec::new();
+        reporter::write_progress(
+            &mut output,
+            &intent,
+            tx_hash(0x22),
+            BridgeProgress::WaitingForRelayer,
+        )?;
+        let text = String::from_utf8(output)?;
+        assert!(text.contains("one check followed by a 12 s wait"));
+        assert!(!text.contains("next check"));
+        Ok(())
+    }
+
+    #[test]
+    fn relay_wait_reports_schedule_and_safe_recovery_for_the_actual_route() -> Result<()> {
+        let intent = relay_intent(sample_args())?;
+        let hash = tx_hash(0x22);
+        let mut output = Vec::new();
+        let lines = SharedJsonLines::default();
+        let json = JsonReporter::new(lines.clone());
+        json.report_intent(&intent)?;
+        for stage in [
+            BridgeProgress::AwaitingAttestation,
+            BridgeProgress::WaitingForRelayer,
+            BridgeProgress::MintSubmitted {
+                mint_tx: tx_hash(0x33),
+            },
+        ] {
+            reporter::write_progress(&mut output, &intent, hash, stage)?;
+            json.report_progress(&intent, hash, stage)?;
+        }
+        let text = String::from_utf8(output)?;
+        assert!(text.contains("Waiting for Circle attestation"));
+        assert!(text.contains("60 checks, 5 s interval"));
+        assert!(text.contains("5 min of scheduled waits plus RPC time"));
+        assert!(text.contains("next check starts 5 s"));
+        assert!(text.contains("Do not repeat the burn"));
+        assert!(text.contains("ready_to_mint"));
+        assert!(text.contains("Stop the waiting process first"));
+        assert!(text.contains("Do not retry while pending"));
+        assert!(!text.contains(".example"));
+        let commands: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("cctp "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                format!("cctp status --from hyperevm --to ethereum --burn-tx {hash}"),
+                format!(
+                    "cctp recover --from hyperevm --to ethereum --burn-tx {hash} --relay-trezor-account 3"
+                ),
+            ]
+        );
+        for command in commands {
+            let _parsed = Cli::try_parse_from(command.split_whitespace())?;
+        }
+        let events = lines.json_values();
+        assert_eq!(
+            events[0]["data"]["relay_policy"]["receive_polling"],
+            serde_json::json!({
+                "max_attempts": 60, "poll_interval_secs": 5, "scheduled_sleep_secs": 300
+            })
+        );
+        assert_eq!(events[1]["data"]["stage"], "awaiting_attestation");
+        assert_eq!(events[2]["event"], "bridge_progress");
+        assert_eq!(events[2]["data"]["stage"], "waiting_for_relayer");
+        assert_eq!(events[2]["data"]["burn_tx"], hash.to_string());
+        assert_eq!(events[3]["data"]["mint_tx"], tx_hash(0x33).to_string());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn workflow_prefers_relayer_before_fallback() {
         let allowance = U256::from(2_000_000u64);
@@ -2003,7 +2162,10 @@ mod tests {
             .await
             .expect("mock burn is submitted");
         assert_eq!(workflow.runtime.calls, ["get_allowance", "burn"]);
-        let outcome = workflow.complete(burn).await.expect("workflow succeeds");
+        let (outcome, progress) = complete_with_progress(&mut workflow, burn).await;
+        let outcome = outcome.expect("mock workflow completes");
+        use BridgeProgress::*;
+        assert_eq!(progress, [AwaitingAttestation, WaitingForRelayer]);
 
         assert_eq!(outcome.approval, ApprovalOutcome::Skipped { allowance });
         assert_eq!(outcome.burn_tx, tx_hash(0x22));
@@ -2047,10 +2209,8 @@ mod tests {
                 .submit_burn()
                 .await
                 .expect("mock burn is submitted");
-            let err = workflow
-                .complete(burn)
-                .await
-                .expect_err("a failed read must stop the workflow");
+            let (result, progress) = complete_with_progress(&mut workflow, burn).await;
+            let err = result.expect_err("a failed read must stop the workflow");
             assert_eq!(
                 err.downcast_ref::<CctpError>()
                     .expect("SDK cause is preserved")
@@ -2058,12 +2218,17 @@ mod tests {
                 cause
             );
             assert!(err.to_string().contains("destination receipt check failed"));
+            use BridgeProgress::*;
+            assert_eq!(
+                progress,
+                [AwaitingAttestation, WaitingForRelayer, RelayCheckFailed]
+            );
             assert_eq!(workflow.runtime.calls.last(), Some(&"wait_for_receive"));
             assert_eq!(workflow.runtime.last_mint_from, None);
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn workflow_falls_back_to_self_relay_when_relayer_wait_expires() {
         let relay_submitter = address!("0000000000000000000000000000000000000003");
         let runtime = MockBridgeRuntime {
@@ -2077,7 +2242,33 @@ mod tests {
             .submit_burn()
             .await
             .expect("mock burn is submitted");
-        let outcome = workflow.complete(burn).await.expect("workflow succeeds");
+        workflow.config.receive_polling = ReceiptPolling::Default;
+        let started = tokio::time::Instant::now();
+        let mut progress = Vec::new();
+        let outcome = workflow
+            .complete(burn, |event| {
+                if event == BridgeProgress::WaitingForRelayer {
+                    assert_eq!(started.elapsed(), Duration::ZERO);
+                }
+                progress.push(event);
+                Ok(())
+            })
+            .await
+            .expect("workflow succeeds");
+        assert_eq!(started.elapsed(), Duration::from_secs(300));
+        use BridgeProgress::*;
+        assert_eq!(
+            progress,
+            [
+                AwaitingAttestation,
+                WaitingForRelayer,
+                RelayWaitExpired,
+                PreparingMint,
+                MintSubmitted {
+                    mint_tx: tx_hash(0x33)
+                }
+            ]
+        );
 
         assert_eq!(
             outcome.completion,
@@ -2100,7 +2291,7 @@ mod tests {
         assert_eq!(workflow.runtime.last_mint_from, Some(relay_submitter));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unconfirmed_fallback_retains_the_mint_hash_without_resubmitting() {
         let mint = tx_hash(0x33);
         let runtime = MockBridgeRuntime {
@@ -2114,11 +2305,13 @@ mod tests {
             .submit_burn()
             .await
             .expect("mock burn is submitted");
-        let err = workflow
-            .complete(burn)
-            .await
-            .expect_err("a pending mint is not completion");
+        let (result, progress) = complete_with_progress(&mut workflow, burn).await;
+        let err = result.expect_err("a pending mint is not completion");
         assert!(err.to_string().contains(&mint.to_string()));
+        assert_eq!(
+            progress.last(),
+            Some(&BridgeProgress::MintSubmitted { mint_tx: mint })
+        );
         assert_eq!(err.root_cause().to_string(), "pending receipt");
         for action in ["burn", "mint_if_needed", "wait_destination_receipt"] {
             assert_eq!(
@@ -2134,7 +2327,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fallback_recognizes_a_relayer_winning_after_timeout() {
         let runtime = MockBridgeRuntime {
             receive_result: Err(CctpError::ReceiveTimeout),
@@ -2146,10 +2339,18 @@ mod tests {
             .submit_burn()
             .await
             .expect("mock burn is submitted");
-        let outcome = workflow
-            .complete(burn)
-            .await
-            .expect("the external relay completed");
+        let (outcome, progress) = complete_with_progress(&mut workflow, burn).await;
+        let outcome = outcome.expect("the external relay completed");
+        use BridgeProgress::*;
+        assert_eq!(
+            progress,
+            [
+                AwaitingAttestation,
+                WaitingForRelayer,
+                RelayWaitExpired,
+                PreparingMint
+            ]
+        );
         assert_eq!(
             outcome.completion,
             CompletionOutcome::FallbackSelfRelayAlreadyCompleted
@@ -2177,7 +2378,19 @@ mod tests {
             .submit_burn()
             .await
             .expect("mock burn is submitted");
-        let outcome = workflow.complete(burn).await.expect("workflow succeeds");
+        let (outcome, progress) = complete_with_progress(&mut workflow, burn).await;
+        let outcome = outcome.expect("mock workflow completes");
+        use BridgeProgress::*;
+        assert_eq!(
+            progress,
+            [
+                AwaitingAttestation,
+                PreparingMint,
+                MintSubmitted {
+                    mint_tx: tx_hash(0x33)
+                }
+            ]
+        );
 
         assert_eq!(
             outcome.approval,
@@ -2231,6 +2444,20 @@ mod tests {
         ROUTE_CATALOG
             .resolve(ChainArg::EthereumSepolia, ChainArg::BaseSepolia)
             .expect("supported testnet route")
+    }
+
+    async fn complete_with_progress(
+        workflow: &mut BridgeWorkflow<MockBridgeRuntime>,
+        burn: SubmittedBurn,
+    ) -> (Result<BridgeOutcome>, Vec<BridgeProgress>) {
+        let mut progress = Vec::new();
+        let outcome = workflow
+            .complete(burn, |event| {
+                progress.push(event);
+                Ok(())
+            })
+            .await;
+        (outcome, progress)
     }
 
     fn mock_relayer_workflow(
@@ -2343,9 +2570,12 @@ mod tests {
         async fn wait_for_receive(
             &mut self,
             _message: &[u8],
-            _polling: ReceiptPolling,
+            polling: ReceiptPolling,
         ) -> cctp_rs::Result<()> {
             self.calls.push("wait_for_receive");
+            if matches!(self.receive_result, Err(CctpError::ReceiveTimeout)) {
+                sleep(Duration::from_secs(polling.resolve().total_timeout_secs())).await;
+            }
             std::mem::replace(&mut self.receive_result, Ok(()))
         }
 

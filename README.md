@@ -163,6 +163,8 @@ default it checks up to 60 times, sleeping five seconds after each unused
 result, including the last. That schedules five minutes of sleep plus RPC
 time. Set `--receive-attempts` or `--receive-interval-secs` independently
 to change the schedule. The bridge intent shows the schedule before signing.
+When the wait starts, the CLI shows when to expect the next check. The interval
+starts when the previous RPC call returns. A slow call can extend the wait.
 
 With cctp-rs 9.1, Standard transfers to Ethereum can reach self-relay much
 sooner than the previous 19 hours of scheduled waits. Only an exhausted
@@ -226,13 +228,24 @@ The JSON stream includes a `bridge_intent` event with the route, signer,
 recipient, amount, transfer mode, relay policy, provider checks, contracts, and
 configuration provenance. Live runs emit `workflow_start`, then `burn_submitted`
 with `data.burn_tx` as soon as the RPC returns the hash, before waiting for
-a receipt. A successful run ends with `bridge_outcome`.
+a receipt. For relayer waits, `data.relay_policy.receive_polling` in the intent
+contains `max_attempts`, `poll_interval_secs` and `scheduled_sleep_secs`.
+Immediate self-relay omits this field.
+
+After submission, `bridge_progress` events identify the burn in `data.burn_tx`.
+The `data.stage` values distinguish `awaiting_attestation`, `waiting_for_relayer`,
+`relay_wait_expired`, `relay_check_failed`, `preparing_mint` and `mint_submitted`.
+The last includes `data.mint_tx` while the receipt is pending. A successful run
+ends with `bridge_outcome`. Consumers should dispatch by event name and allow
+additional progress events.
 
 The bridge intent also prints provenance for high-impact configuration values,
 including route, amount, recipient, wallet accounts, relay mode, fast mode, fee
 cap, and RPC endpoint roles. RPC endpoints are redacted to scheme, port, and a
 masked host suffix so API keys in host labels, paths, usernames, passwords, or
-query strings are not shown.
+query strings are not shown. CLI diagnostics keep transaction hashes and the
+failed operation while withholding raw provider errors. Verbose logging keeps
+CLI and SDK progress events and filters out transport and signer traces.
 
 ## Check or finish an interrupted transfer
 
@@ -252,7 +265,13 @@ Use `--output json` for these status events:
 - `ready_to_mint`: the destination accepted a simulation. You can wait for a
   relayer or pay destination gas to submit the mint yourself.
 
-For the last case only, select the Trezor index that will pay destination gas:
+You can run `status` in a second terminal while `bridge` waits. If you choose
+to self-relay a `ready_to_mint` burn, stop the waiting process first. Never run
+two signing flows at once. If a mint was already submitted, check its receipt
+and wait for it to resolve before considering a retry. A pending mint can
+still appear as `ready_to_mint`.
+
+For recovery, select the Trezor index that will pay destination gas:
 
 ```sh
 cctp recover --from hyperevm --to ethereum --burn-tx "$BURN_TX" \
@@ -262,7 +281,7 @@ cctp recover --from hyperevm --to ethereum --burn-tx "$BURN_TX" \
 Review the original amount, fee, recipient, destination contract, and gas payer
 before typing `CONFIRM`. Recovery cannot change the recipient, approve tokens,
 or submit another burn. It checks for a relayer again before minting. JSON mode
-reports `recovery_intent`, then `mint_submitted` and `mint_confirmed` for a
+reports `recovery_intent`, `preparing_mint`, `mint_submitted` and `mint_confirmed` for a
 self-relay. If interrupted again, use `status` with the original burn hash.
 
 Both commands require an explicit route and use the same RPC flags, environment

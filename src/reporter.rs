@@ -16,8 +16,8 @@ use crate::recovery::Progress;
 use crate::routes::RouteConfig;
 use crate::wallet::{ResolvedRelay, WalletAccount, WalletConfig};
 use crate::{
-    ApprovalOutcome, BridgeOutcome, CompletionOutcome, FastFeeCapSource, ResolvedTransferMode,
-    mode_label,
+    ApprovalOutcome, BridgeOutcome, BridgeProgress, CompletionOutcome, FastFeeCapSource,
+    ResolvedTransferMode, mode_label,
 };
 
 #[derive(Clone, Debug)]
@@ -29,7 +29,7 @@ pub(crate) struct BridgeIntent {
     pub(crate) amount: UsdcAmount,
     pub(crate) transfer: ResolvedTransferMode,
     pub(crate) relay: ResolvedRelay,
-    receive_polling: PollingConfig,
+    receive_polling: ReceiptSchedule,
     pub(crate) provider_validation: ProviderValidation,
     pub(crate) contracts: BridgeContracts,
     pub(crate) provenance: BridgeConfigProvenance,
@@ -45,6 +45,7 @@ impl BridgeIntent {
         contracts: BridgeContracts,
         transfer: ResolvedTransferMode,
     ) -> Self {
+        let polling = config.receive_polling.resolve();
         Self {
             route: config.route,
             source_account,
@@ -53,7 +54,10 @@ impl BridgeIntent {
             amount: config.amount,
             transfer,
             relay,
-            receive_polling: config.receive_polling.resolve(),
+            receive_polling: ReceiptSchedule {
+                polling,
+                scheduled_sleep_secs: polling.total_timeout_secs(),
+            },
             provider_validation,
             contracts,
             provenance: config.provenance.clone(),
@@ -81,6 +85,18 @@ impl Reporter for ConfiguredReporter {
         match self {
             Self::Human(reporter) => reporter.report_burn(route, burn_tx),
             Self::Json(reporter) => reporter.report_burn(route, burn_tx),
+        }
+    }
+
+    fn report_progress(
+        &self,
+        intent: &BridgeIntent,
+        burn_tx: TxHash,
+        progress: BridgeProgress,
+    ) -> Result<()> {
+        match self {
+            Self::Human(reporter) => reporter.report_progress(intent, burn_tx, progress),
+            Self::Json(reporter) => reporter.report_progress(intent, burn_tx, progress),
         }
     }
 
@@ -128,6 +144,13 @@ fn wallet_label(wallet: WalletConfig) -> String {
 pub(crate) trait Reporter {
     fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()>;
 
+    fn report_progress(
+        &self,
+        intent: &BridgeIntent,
+        burn_tx: TxHash,
+        progress: BridgeProgress,
+    ) -> Result<()>;
+
     fn report_intent(&self, intent: &BridgeIntent) -> Result<()>;
 
     fn report_dry_run_complete(&self) -> Result<()>;
@@ -141,12 +164,19 @@ impl Reporter for HumanReporter {
     fn report_burn(&self, route: RouteConfig, burn_tx: TxHash) -> Result<()> {
         let mut out = io::stdout().lock();
         writeln!(out, "Burn submitted: {burn_tx}")?;
-        writeln!(
-            out,
-            "Check status: cctp status --from {} --to {} --burn-tx {burn_tx}",
-            route.from(),
-            route.to()
-        )?;
+        writeln!(out, "Check with {}", status_command(route, burn_tx))?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn report_progress(
+        &self,
+        intent: &BridgeIntent,
+        burn_tx: TxHash,
+        progress: BridgeProgress,
+    ) -> Result<()> {
+        let mut out = io::stdout().lock();
+        write_progress(&mut out, intent, burn_tx, progress)?;
         out.flush()?;
         Ok(())
     }
@@ -171,6 +201,104 @@ impl Reporter for HumanReporter {
         Ok(())
     }
 }
+
+pub(super) fn status_command(route: RouteConfig, burn_tx: TxHash) -> String {
+    format!(
+        "cctp status --from {} --to {} --burn-tx {burn_tx}",
+        route.from(),
+        route.to()
+    )
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ReceiptSchedule {
+    #[serde(flatten)]
+    polling: PollingConfig,
+    scheduled_sleep_secs: u64,
+}
+
+fn duration_label(seconds: u64) -> String {
+    if seconds.is_multiple_of(3600) {
+        format!("{} h", seconds / 3600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    }
+}
+
+impl std::fmt::Display for ReceiptSchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let attempts = self.polling.max_attempts();
+        let interval = duration_label(self.polling.poll_interval_secs());
+        let total = duration_label(self.scheduled_sleep_secs);
+        if attempts == 1 {
+            return write!(
+                f,
+                "one check followed by a {interval} wait if unreceived, plus RPC time"
+            );
+        }
+        write!(
+            f,
+            "{attempts} checks, {interval} interval, up to {total} of scheduled waits plus RPC time"
+        )
+    }
+}
+
+pub(super) fn write_progress(
+    out: &mut impl Write,
+    intent: &BridgeIntent,
+    burn_tx: TxHash,
+    progress: BridgeProgress,
+) -> io::Result<()> {
+    match progress {
+        BridgeProgress::AwaitingAttestation => {
+            writeln!(out, "Burn confirmed. Waiting for Circle attestation.")
+        }
+        BridgeProgress::WaitingForRelayer => {
+            let schedule = intent.receive_polling;
+            let from = intent.route.from();
+            let to = intent.route.to();
+            let WalletConfig::Trezor { account } = intent.relay.account().wallet;
+            writeln!(out, "Attestation ready. Waiting for a relayer on {to}.")?;
+            writeln!(out, "Checking now. The schedule allows {schedule}.")?;
+            if schedule.polling.max_attempts() > 1 {
+                let interval = duration_label(schedule.polling.poll_interval_secs());
+                writeln!(
+                    out,
+                    "If still pending, the next check starts {interval} after this check returns."
+                )?;
+            }
+            writeln!(out, "Do not repeat the burn. Run this in another terminal.")?;
+            writeln!(out, "{}", status_command(intent.route, burn_tx))?;
+            writeln!(
+                out,
+                "Ready to mint (ready_to_mint) means the simulation passed. A mint may still be pending.\nTo recover this burn yourself and pay destination gas, follow these steps.\nStop the waiting process first. Never run concurrent signers or retry a pending mint."
+            )?;
+            writeln!(
+                out,
+                "cctp recover --from {from} --to {to} --burn-tx {burn_tx} --relay-trezor-account {account}"
+            )
+        }
+        BridgeProgress::RelayWaitExpired => writeln!(
+            out,
+            "Relay wait expired. Checking whether fallback self-relay is needed."
+        ),
+        BridgeProgress::RelayCheckFailed => writeln!(
+            out,
+            "Destination receipt check failed. Stopping without self-relay. Check status before recovery."
+        ),
+        BridgeProgress::PreparingMint => writeln!(out, "{MINT_PROMPT}"),
+        BridgeProgress::MintSubmitted { mint_tx } => write_pending_mint(out, mint_tx),
+    }
+}
+
+fn write_pending_mint(out: &mut impl Write, hash: TxHash) -> io::Result<()> {
+    writeln!(out, "Submitted destination mint {hash}")?;
+    writeln!(out, "Waiting for a receipt. Do not retry while pending.")
+}
+
+const MINT_PROMPT: &str = "Checking for an existing mint. If needed, review the destination mint signature request on your Trezor.";
 
 impl HumanReporter {
     fn report_intent(&self, intent: &BridgeIntent) {
@@ -211,13 +339,7 @@ impl HumanReporter {
                 println!("Relay wallet source: {}", intent.provenance.relay_wallet);
             }
             ResolvedRelay::WaitForRelayer { fallback } => {
-                let polling = intent.receive_polling;
-                println!(
-                    "Destination receipt checks: up to {} attempts at {}s intervals ({}s scheduled sleep plus RPC time)",
-                    polling.max_attempts(),
-                    polling.poll_interval_secs(),
-                    polling.total_timeout_secs()
-                );
+                println!("After attestation, allow {}.", intent.receive_polling);
                 println!(
                     "If the wait expires, the fallback signer pays destination gas for any mint it submits."
                 );
@@ -323,18 +445,16 @@ impl HumanReporter {
                 println!("Transfer completed by a permissionless relayer.");
             }
             CompletionOutcome::SelfRelayMinted { tx_hash } => {
-                println!("Mint tx: {tx_hash}");
+                println!("Destination mint confirmed: {tx_hash}");
             }
             CompletionOutcome::SelfRelayAlreadyCompleted => {
                 println!("Transfer was already completed by a relayer.");
             }
             CompletionOutcome::FallbackSelfRelayMinted { tx_hash } => {
-                println!("Relayer wait expired; fallback mint tx: {tx_hash}");
+                println!("Fallback mint confirmed: {tx_hash}");
             }
             CompletionOutcome::FallbackSelfRelayAlreadyCompleted => {
-                println!(
-                    "Relayer wait expired; transfer was already completed before fallback mint."
-                );
+                println!("Transfer was already completed before fallback mint.");
             }
         }
         println!("Transfer complete.");
@@ -370,6 +490,15 @@ where
             route: JsonRoute(route),
             burn_tx,
         })
+    }
+
+    fn report_progress(
+        &self,
+        _intent: &BridgeIntent,
+        burn_tx: TxHash,
+        progress: BridgeProgress,
+    ) -> Result<()> {
+        self.report_event(JsonReportEvent::BridgeProgress { burn_tx, progress })
     }
 
     fn report_intent(&self, intent: &BridgeIntent) -> Result<()> {
@@ -433,7 +562,15 @@ enum JsonReportEvent {
     BridgeIntent(Box<JsonBridgeIntent>),
     DryRunComplete(JsonDryRunComplete),
     WorkflowStart(JsonWorkflowStart),
-    BurnSubmitted { route: JsonRoute, burn_tx: TxHash },
+    BurnSubmitted {
+        route: JsonRoute,
+        burn_tx: TxHash,
+    },
+    BridgeProgress {
+        burn_tx: TxHash,
+        #[serde(flatten)]
+        progress: BridgeProgress,
+    },
     BridgeOutcome(Box<JsonBridgeOutcome>),
 }
 
@@ -478,6 +615,10 @@ impl ConfiguredReporter {
                         writeln!(out, "Recipient: {}", burn.recipient)?;
                         writeln!(out, "Executed finality: {}", burn.finality)?;
                         writeln!(out, "Destination MessageTransmitterV2: {contract}")?;
+                        writeln!(
+                            out,
+                            "Mint simulation passed. A pending transaction may still exist. Do not sign twice or repeat the burn."
+                        )?;
                         if let Progress::Intent(_, account) = progress {
                             writeln!(
                                 out,
@@ -488,9 +629,8 @@ impl ConfiguredReporter {
                             writeln!(out, "Gas payer derivation: {}", account.derivation_path())?;
                         }
                     }
-                    Progress::Submitted(hash) => {
-                        writeln!(out, "Destination mint submitted: {hash}")?
-                    }
+                    Progress::PreparingMint => writeln!(out, "{MINT_PROMPT}")?,
+                    Progress::Submitted(hash) => write_pending_mint(&mut out, hash)?,
                     Progress::Confirmed(hash) => {
                         writeln!(out, "Destination mint confirmed: {hash}")?
                     }
@@ -531,6 +671,7 @@ fn recovery_event(
                 "ready_to_mint"
             }
         }
+        Progress::PreparingMint => "preparing_mint",
         Progress::Submitted(hash) => {
             data["mint_tx"] = json!(hash);
             "mint_submitted"
@@ -662,13 +803,6 @@ struct JsonFastFee {
 }
 
 #[derive(Serialize)]
-struct JsonReceiptSchedule {
-    #[serde(flatten)]
-    polling: PollingConfig,
-    scheduled_sleep_secs: u64,
-}
-
-#[derive(Serialize)]
 struct JsonRelayPolicy {
     mode: RelayMode,
     policy: &'static str,
@@ -677,7 +811,7 @@ struct JsonRelayPolicy {
     destination_provider: JsonDestinationProvider,
     fallback: Option<JsonRelayFallbackPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    receive_polling: Option<JsonReceiptSchedule>,
+    receive_polling: Option<ReceiptSchedule>,
     #[serde(serialize_with = "serialize_display")]
     relay_wallet: RelayWalletProvenance,
 }
@@ -890,10 +1024,7 @@ fn json_bridge_intent(intent: &BridgeIntent) -> JsonBridgeIntent {
     let (fallback, receive_polling) = match intent.relay {
         ResolvedRelay::WaitForRelayer { .. } => (
             Some(JsonRelayFallbackPolicy::SelfRelaySigner),
-            Some(JsonReceiptSchedule {
-                polling: intent.receive_polling,
-                scheduled_sleep_secs: intent.receive_polling.total_timeout_secs(),
-            }),
+            Some(intent.receive_polling),
         ),
         ResolvedRelay::SelfRelay { .. } => (None, None),
     };

@@ -41,6 +41,7 @@ pub(crate) enum Progress<'a> {
     AlreadyReceived,
     Ready(&'a AttestedBurn),
     Intent(&'a AttestedBurn, WalletAccount),
+    PreparingMint,
     Submitted(TxHash),
     Confirmed(TxHash),
 }
@@ -102,6 +103,7 @@ async fn execute<R: RecoveryRuntime>(
     let relay = runtime.destination_signer(wallet).await?;
     report(Progress::Intent(&burn, relay.account))?;
     approval.confirm(Confirmation::DestinationMint(burn.amount))?;
+    report(Progress::PreparingMint)?;
     match runtime
         .mint_if_needed(burn, relay)
         .await
