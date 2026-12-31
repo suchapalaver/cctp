@@ -13,11 +13,12 @@ wait expires.
 ## Install
 
 ```sh
-cargo install cctp
+cargo install cctp --locked
+cctp --version
 ```
 
-The source repository, published crate, and installed command are all named
-`cctp`.
+Use `--locked` to install the dependency versions tested for the release.
+Check the installed version before signing a transfer.
 
 ## Development
 
