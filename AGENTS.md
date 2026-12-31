@@ -40,6 +40,20 @@ Use `nix develop -c cargo fmt` before committing Rust changes.
 - Release only when there is a clear user-facing reason. Internal refactors can
   wait for the next functional release.
 
+## Dependency Audits
+
+Run `cargo audit` from this checkout. Cross-repository `--file` checks can
+inherit another project's exclusions. CI retains the raw RustSec report and
+warns on the known issue in [Alloy](https://github.com/alloy-rs/alloy/issues/4445).
+Check the report even when CI passes.
+
+Publication blocks on RUSTSEC-2026-0387 by default. Follow the
+[SDK release policy](https://github.com/suchapalaver/cctp-rs/blob/main/AGENTS.md#dependency-audits-and-releases)
+for any explicit maintainer decision on a single CLI tag and commit. Use this
+repository's variable and record the rationale in the CLI release PR. Manual
+dispatch only runs a dry run. Keep the CI and release action pins together
+when adopting a reviewed SDK policy change.
+
 ## Rust Conventions
 
 - Use `dotenvy`, not `dotenv`.
