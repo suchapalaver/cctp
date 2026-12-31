@@ -192,6 +192,7 @@ impl Mock {
                     assert_eq!(payer.address, Address::repeat_byte(4));
                     "intent"
                 }
+                Progress::PreparingMint => "preparing mint",
                 Progress::Submitted(_) => "submitted",
                 Progress::Confirmed(_) => "confirmed",
             });
@@ -322,7 +323,7 @@ async fn recovery_requires_confirmation_and_handles_a_relayer_winning_the_race()
             assert!(result.is_err());
         } else {
             result?;
-            expected.push("mint if needed");
+            expected.extend(["preparing mint", "mint if needed"]);
             if scenario == Scenario::Race {
                 expected.push("received");
             } else {
@@ -331,5 +332,37 @@ async fn recovery_requires_confirmation_and_handles_a_relayer_winning_the_race()
         }
         assert_eq!(mock.calls.into_inner(), expected);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_burn_can_be_checked_recovered_and_checked_again() -> Result<()> {
+    let mut mock = Mock {
+        scenario: Scenario::Ready,
+        calls: RefCell::default(),
+    };
+    mock.run(Action::Status).await?;
+    mock.run(recover()).await?;
+    mock.scenario = Scenario::Received;
+    mock.run(Action::Status).await?;
+    mock.run(recover()).await?;
+    assert_eq!(
+        mock.calls.into_inner(),
+        [
+            "simulate",
+            "ready",
+            "simulate",
+            "destination signer",
+            "intent",
+            "confirm",
+            "preparing mint",
+            "mint if needed",
+            "submitted",
+            "receipt",
+            "confirmed",
+            "received",
+            "received",
+        ]
+    );
     Ok(())
 }

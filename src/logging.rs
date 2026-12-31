@@ -21,13 +21,16 @@ fn subscriber(
         .with_env_filter(filter)
         .with_writer(writer)
         .finish()
-        // Signer spans contain session IDs and client events include protocol payloads.
-        // Filter both outside EnvFilter so even target-specific RUST_LOG cannot opt in.
+        // Dependency spans can include RPC hosts, request bodies or wallet sessions.
+        // SDK errors can also carry the full provider URL. Keep progress events.
         .with(filter_fn(|meta| {
-            !matches!(
-                meta.target().split("::").next(),
-                Some("alloy_signer_trezor" | "trezor_client")
-            )
+            matches!(meta.target().split("::").next(), Some("cctp" | "cctp_rs"))
+                && !meta.fields().iter().any(|field| {
+                    matches!(
+                        field.name(),
+                        "error" | "original_error" | "response_body" | "url"
+                    )
+                })
         }))
 }
 
@@ -38,7 +41,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wallet_spans_and_events_stay_private_even_with_verbose_filters() -> io::Result<()> {
+    fn wallet_and_rpc_data_stay_private_even_with_verbose_filters() -> io::Result<()> {
         for directive in [
             DEFAULT_LOG_FILTER,
             "trace",
@@ -54,6 +57,9 @@ mod tests {
                 tracing::info!(target: "alloy_signer_trezor::signer", "private-return");
                 tracing::warn!(target: "trezor_client", "private-transport");
                 tracing::trace!(target: "trezor_client::client", "private-payload");
+                tracing::debug!(target: "alloy_transport_http", host = "private-host");
+                tracing::error!(target: "cctp_rs::bridge", error = "private-rpc");
+                tracing::info!(target: "cctp_rs::bridge", original_error = "private-race");
                 tracing::info!(target: "cctp_rs", "bridge progress");
             });
 
