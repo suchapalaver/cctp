@@ -20,6 +20,20 @@ cctp --version
 Use `--locked` to install the dependency versions tested for the release.
 Check the installed version before signing a transfer.
 
+### Token overrides and EURC
+
+Use the default USDC address for your source chain. Never supply EURC via
+`--usdc` or the `usdc` configuration setting. A locked install of cctp 0.4.2
+uses an SDK that can approve the wrong spender if given an EURC address.
+Upgrade to 0.4.3 or later and check `cctp --version` before use.
+
+Starting with 0.4.3, the CLI requires cctp-rs 9.1.1 or later. The SDK rejects
+known source-chain EURC addresses before allowance checks, approvals or
+burns. Other overrides still require independent verification. If you
+previously supplied EURC, [review your source-chain allowances](https://github.com/suchapalaver/cctp-rs/issues/235)
+and revoke unintended approvals using a trusted wallet. Upgrading cannot
+revoke them.
+
 ## Development
 
 Use the latest stable Rust release. Rustup and Nix both read
