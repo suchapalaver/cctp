@@ -1410,9 +1410,9 @@ dependencies = [
 
 [[package]]
 name = "cctp-rs"
-version = "9.1.0"
+version = "9.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2082236b1d17a0f8b92a0e1a3a8b9eaa2a06f30e202017575fde29213edc846"
+checksum = "ee550bc01f58be220621821a5a39f0998933876d11451a6fca16ddb738dac796"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
